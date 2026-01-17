@@ -4,6 +4,10 @@ import hashlib
 import mysql.connector  # type: ignore
 from contextlib import contextmanager
 from typing import Optional, Dict, List, Tuple
+from dotenv import load_dotenv
+
+# Load environment variables from .env file
+load_dotenv()
 
 
 class Database:
