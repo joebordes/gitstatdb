@@ -1,0 +1,517 @@
+"""Database inserter for git repository data."""
+from typing import Dict, List, Optional, Set, Tuple
+from datetime import datetime
+import json
+from .db import Database
+from .git_collector import Commit, Branch, Tag, Author
+
+
+class DatabaseInserter:
+    """Inserts collected git data into the database."""
+
+    def __init__(self, db: Database):
+        """
+        Initialize database inserter.
+
+        Args:
+            db: Database instance
+        """
+        self.db = db
+        self.author_cache: Dict[Tuple[str, str], int] = {}  # (name, email) -> id
+        self.file_cache: Dict[Tuple[int, str], int] = {}  # (repo_id, path) -> id
+        self.commit_cache: Dict[str, int] = {}  # hash -> id
+
+    def insert_repository(self, repo_info: Dict) -> int:
+        """
+        Insert repository and return its ID.
+
+        Args:
+            repo_info: Repository information dictionary
+
+        Returns:
+            Repository ID
+        """
+        creation_author_id = None
+        if repo_info.get("creation_author"):
+            author = repo_info["creation_author"]
+            creation_author_id = self._get_or_create_author(author.name, author.email)
+
+        repo_id = self.db.get_or_create_repository(
+            name=repo_info["name"],
+            commercial_name=repo_info.get("commercial_name"),
+            description=repo_info.get("description"),
+            remote_origin=repo_info.get("remote_origin"),
+            default_branch=repo_info.get("default_branch")
+        )
+
+        # Update creation date and author if not set
+        if repo_info.get("creation_date") and creation_author_id:
+            self.db.execute(
+                """UPDATE repository
+                   SET creation_date = %s, creation_author_id = %s
+                   WHERE id = %s AND creation_date IS NULL""",
+                (repo_info["creation_date"], creation_author_id, repo_id)
+            )
+
+        return repo_id
+
+    def _get_or_create_author(self, name: str, email: str) -> int:
+        """
+        Get or create author and cache the result.
+
+        Args:
+            name: Author name
+            email: Author email
+
+        Returns:
+            Author ID
+        """
+        key = (name, email)
+        if key not in self.author_cache:
+            self.author_cache[key] = self.db.get_or_create_author(name, email)
+        return self.author_cache[key]
+
+    def _get_or_create_file(self, repository_id: int, path: str) -> int:
+        """
+        Get or create file and cache the result.
+
+        Args:
+            repository_id: Repository ID
+            path: File path
+
+        Returns:
+            File ID
+        """
+        key = (repository_id, path)
+        if key not in self.file_cache:
+            self.file_cache[key] = self.db.get_or_create_file(repository_id, path)
+        return self.file_cache[key]
+
+    def insert_commits(self, repository_id: int, commits: List[Commit]) -> None:
+        """
+        Insert commits into database.
+
+        Args:
+            repository_id: Repository ID
+            commits: List of Commit objects
+        """
+        commit_data = []
+        file_change_data = []
+
+        for commit in commits:
+            # Get author and committer IDs
+            author_id = self._get_or_create_author(commit.author.name, commit.author.email)
+            committer_id = self._get_or_create_author(commit.committer.name, commit.committer.email)
+
+            # Prepare commit data - convert parent_hashes to JSON
+            parent_hashes_json = None
+            if commit.parent_hashes:
+                parent_hashes_json = json.dumps(commit.parent_hashes)
+
+            commit_data.append((
+                commit.hash,
+                author_id,
+                committer_id,
+                commit.message,
+                commit.author_date,
+                commit.commit_date,
+                commit.insertions + commit.deletions,  # churn
+                commit.files_changed,
+                commit.insertions,
+                commit.deletions,
+                commit.is_merge,
+                parent_hashes_json
+            ))
+
+            # Prepare file change data (will be inserted after commits)
+            for fc in commit.file_changes:
+                file_id = self._get_or_create_file(repository_id, fc["path"])
+                file_change_data.append({
+                    "commit_hash": commit.hash,
+                    "file_id": file_id,
+                    "change_type": fc["change_type"],
+                    "insertions": fc.get("insertions", 0),
+                    "deletions": fc.get("deletions", 0),
+                    "old_path": fc.get("old_path")
+                })
+
+        # Insert commits
+        if commit_data:
+            with self.db.connection() as conn:
+                with conn.cursor() as cur:
+                    for data in commit_data:
+                        cur.execute(
+                            """INSERT INTO commit
+                               (hash, author_id, committer_id, message, creation_date, commit_date,
+                               churn, files_changed, insertions, deletions, is_merge, parent_hashes)
+                               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                               ON DUPLICATE KEY UPDATE
+                                   author_id = VALUES(author_id),
+                                   committer_id = VALUES(committer_id),
+                                   message = VALUES(message),
+                                   creation_date = VALUES(creation_date),
+                                   commit_date = VALUES(commit_date),
+                                   churn = VALUES(churn),
+                                   files_changed = VALUES(files_changed),
+                                   insertions = VALUES(insertions),
+                                   deletions = VALUES(deletions),
+                                   is_merge = VALUES(is_merge),
+                                   parent_hashes = VALUES(parent_hashes)""",
+                            data
+                        )
+                        # Get the commit ID (either newly inserted or existing)
+                        cur.execute("SELECT id FROM commit WHERE hash = %s", (data[0],))
+                        result = cur.fetchone()
+                        if result:
+                            self.commit_cache[data[0]] = result[0]
+
+        # Insert file changes
+        if file_change_data:
+            with self.db.connection() as conn:
+                with conn.cursor() as cur:
+                    for fc in file_change_data:
+                        commit_id = self.commit_cache.get(fc["commit_hash"])
+                        if not commit_id:
+                            cur.execute("SELECT id FROM commit WHERE hash = %s", (fc["commit_hash"],))
+                            result = cur.fetchone()
+                            if result:
+                                commit_id = result[0]
+                                self.commit_cache[fc["commit_hash"]] = commit_id
+                            else:
+                                continue
+
+                        cur.execute(
+                            """INSERT IGNORE INTO file_change
+                               (commit_id, file_id, change_type, insertions, deletions, old_path)
+                               VALUES (%s, %s, %s, %s, %s, %s)""",
+                            (commit_id, fc["file_id"], fc["change_type"],
+                             fc["insertions"], fc["deletions"], fc["old_path"])
+                        )
+
+    def insert_branches(self, repository_id: int, branches: List[Branch], commits: List[Commit]) -> Dict[str, int]:
+        """
+        Insert branches and link them to commits.
+
+        Args:
+            repository_id: Repository ID
+            branches: List of Branch objects
+            commits: List of Commit objects (to get commit IDs)
+
+        Returns:
+            Dictionary mapping branch names to branch IDs
+        """
+        branch_ids = {}
+        commit_hash_to_id = {}
+
+        # Build commit hash to ID mapping
+        for commit in commits:
+            commit_id = self.commit_cache.get(commit.hash)
+            if not commit_id:
+                result = self.db.execute_one("SELECT id FROM commit WHERE hash = %s", (commit.hash,))
+                if result:
+                    commit_id = result[0]
+                    self.commit_cache[commit.hash] = commit_id
+                    commit_hash_to_id[commit.hash] = commit_id
+            else:
+                commit_hash_to_id[commit.hash] = commit_id
+
+        # Insert branches
+        for branch in branches:
+            author_id = None
+            creation_date = None
+
+            # Get branch creation info from first commit
+            if branch.commit_hashes:
+                first_commit_hash = branch.commit_hashes[-1]  # Last in rev-list is first chronologically
+                commit_obj = next((c for c in commits if c.hash == first_commit_hash), None)
+                if commit_obj:
+                    author_id = self._get_or_create_author(commit_obj.author.name, commit_obj.author.email)
+                    creation_date = commit_obj.author_date
+
+            # Calculate branch statistics
+            branch_commits = [c for c in commits if c.hash in branch.commit_hashes]
+            total_commits = len(branch_commits)
+            churn = sum(c.insertions + c.deletions for c in branch_commits)
+
+            with self.db.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """INSERT INTO branch
+                           (name, repository_id, total_commits, churn, author_id, creation_date, is_default, deleted)
+                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                           ON DUPLICATE KEY UPDATE
+                               total_commits = VALUES(total_commits),
+                               churn = VALUES(churn),
+                               author_id = COALESCE(VALUES(author_id), branch.author_id),
+                               creation_date = COALESCE(VALUES(creation_date), branch.creation_date),
+                               is_default = VALUES(is_default),
+                               updated_at = CURRENT_TIMESTAMP""",
+                        (branch.name, repository_id, total_commits, churn, author_id,
+                         creation_date, branch.is_default, branch.is_deleted)
+                    )
+                    # Get branch ID
+                    cur.execute("SELECT id FROM branch WHERE repository_id = %s AND name = %s",
+                               (repository_id, branch.name))
+                    result = cur.fetchone()
+                    if result:
+                        branch_id = result[0]
+                        branch_ids[branch.name] = branch_id
+
+                        # Link commits to branch
+                        commit_branch_data = []
+                        for commit_hash in branch.commit_hashes:
+                            commit_id = commit_hash_to_id.get(commit_hash)
+                            if commit_id:
+                                commit_branch_data.append((commit_id, branch_id))
+
+                        if commit_branch_data:
+                            cur.executemany(
+                                """INSERT IGNORE INTO commit_branch (commit_id, branch_id)
+                                   VALUES (%s, %s)""",
+                                commit_branch_data
+                            )
+
+        return branch_ids
+
+    def insert_tags(self, repository_id: int, tags: List[Tag], branch_ids: Dict[str, int]) -> None:
+        """
+        Insert tags into database.
+
+        Args:
+            repository_id: Repository ID
+            tags: List of Tag objects
+            branch_ids: Dictionary mapping branch names to branch IDs
+        """
+        for tag in tags:
+            # Get commit ID
+            commit_id = self.commit_cache.get(tag.commit_hash)
+            if not commit_id:
+                result = self.db.execute_one("SELECT id FROM commit WHERE hash = %s", (tag.commit_hash,))
+                if result:
+                    commit_id = result[0]
+                    self.commit_cache[tag.commit_hash] = commit_id
+                else:
+                    continue
+
+            author_id = None
+            if tag.author:
+                author_id = self._get_or_create_author(tag.author.name, tag.author.email)
+
+            with self.db.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """INSERT INTO tag
+                           (repository_id, name, commit_id, author_id, message, tag_date, is_annotated)
+                           VALUES (%s, %s, %s, %s, %s, %s, %s)
+                           ON DUPLICATE KEY UPDATE
+                               commit_id = VALUES(commit_id),
+                               author_id = VALUES(author_id),
+                               message = VALUES(message),
+                               tag_date = VALUES(tag_date),
+                               is_annotated = VALUES(is_annotated)""",
+                        (repository_id, tag.name, commit_id, author_id, tag.message,
+                         tag.tag_date, tag.is_annotated)
+                    )
+
+    def insert_merge_info(self, repository_id: int, commits: List[Commit], branch_ids: Dict[str, int]) -> None:
+        """
+        Insert merge information.
+
+        Args:
+            repository_id: Repository ID
+            commits: List of Commit objects
+            branch_ids: Dictionary mapping branch names to branch IDs
+        """
+        merge_commits = [c for c in commits if c.is_merge]
+
+        for commit in merge_commits:
+            commit_id = self.commit_cache.get(commit.hash)
+            if not commit_id:
+                result = self.db.execute_one("SELECT id FROM commit WHERE hash = %s", (commit.hash,))
+                if result:
+                    commit_id = result[0]
+                else:
+                    continue
+
+            # Try to determine source and target branches
+            # This is heuristic - we look at which branches contain the parent commits
+            # Get parent hashes from JSON if stored
+            parent_hashes = commit.parent_hashes
+            if not parent_hashes and commit_id:
+                # Try to get from database
+                result = self.db.execute_one(
+                    "SELECT parent_hashes FROM commit WHERE id = %s", (commit_id,)
+                )
+                if result and result[0]:
+                    try:
+                        parent_hashes = json.loads(result[0])
+                    except (json.JSONDecodeError, TypeError):
+                        parent_hashes = []
+
+            if parent_hashes and len(parent_hashes) >= 2:
+                parent1 = parent_hashes[0]
+                parent2 = parent_hashes[1]
+
+                # Find branches containing each parent
+                parent1_branches = []
+                parent2_branches = []
+
+                for branch_name, branch_id in branch_ids.items():
+                    result = self.db.execute_one(
+                        """SELECT cb.branch_id FROM commit_branch cb
+                           JOIN commit c ON c.id = cb.commit_id
+                           WHERE c.hash = %s AND cb.branch_id = %s""",
+                        (parent1, branch_id)
+                    )
+                    if result:
+                        parent1_branches.append(branch_id)
+
+                    result = self.db.execute_one(
+                        """SELECT cb.branch_id FROM commit_branch cb
+                           JOIN commit c ON c.id = cb.commit_id
+                           WHERE c.hash = %s AND cb.branch_id = %s""",
+                        (parent2, branch_id)
+                    )
+                    if result:
+                        parent2_branches.append(branch_id)
+
+                # Heuristic: target is usually main/master, source is the other
+                target_branch_id = None
+                source_branch_id = None
+
+                for branch_name, branch_id in branch_ids.items():
+                    if branch_name in ["main", "master"] and branch_id in parent1_branches:
+                        target_branch_id = branch_id
+                        source_branch_id = next((b for b in parent2_branches if b != branch_id), None)
+                        break
+                    elif branch_name in ["main", "master"] and branch_id in parent2_branches:
+                        target_branch_id = branch_id
+                        source_branch_id = next((b for b in parent1_branches if b != branch_id), None)
+                        break
+
+                if not target_branch_id and parent1_branches and parent2_branches:
+                    # Fallback: use first branch as target
+                    target_branch_id = parent1_branches[0]
+                    source_branch_id = next((b for b in parent2_branches if b != target_branch_id),
+                                           parent2_branches[0] if parent2_branches else None)
+
+                if target_branch_id and source_branch_id:
+                    with self.db.connection() as conn:
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                """INSERT IGNORE INTO merge
+                                   (merge_commit_id, source_branch_id, target_branch_id, merge_date)
+                                   VALUES (%s, %s, %s, %s)""",
+                                (commit_id, source_branch_id, target_branch_id, commit.commit_date)
+                            )
+
+    def calculate_statistics(self, repository_id: int) -> None:
+        """
+        Calculate and insert repository, branch, and author statistics.
+
+        Args:
+            repository_id: Repository ID
+        """
+        with self.db.connection() as conn:
+            with conn.cursor() as cur:
+                # Repository statistics
+                cur.execute(
+                    """INSERT INTO repository_statistics
+                       (repository_id, total_commits, total_branches, total_tags, total_files,
+                        total_churn, total_insertions, total_deletions, first_commit_date,
+                        last_commit_date, active_authors_count)
+                       SELECT
+                           %s,
+                           COUNT(DISTINCT c.id),
+                           COUNT(DISTINCT b.id),
+                           COUNT(DISTINCT t.id),
+                           COUNT(DISTINCT f.id),
+                           COALESCE(SUM(c.churn), 0),
+                           COALESCE(SUM(c.insertions), 0),
+                           COALESCE(SUM(c.deletions), 0),
+                           MIN(c.commit_date),
+                           MAX(c.commit_date),
+                           COUNT(DISTINCT c.author_id)
+                       FROM repository r
+                       LEFT JOIN branch b ON b.repository_id = r.id
+                       LEFT JOIN commit_branch cb ON cb.branch_id = b.id
+                       LEFT JOIN commit c ON c.id = cb.commit_id
+                       LEFT JOIN tag t ON t.repository_id = r.id
+                       LEFT JOIN file f ON f.repository_id = r.id
+                       WHERE r.id = %s
+                       ON DUPLICATE KEY UPDATE
+                           total_commits = VALUES(total_commits),
+                           total_branches = VALUES(total_branches),
+                           total_tags = VALUES(total_tags),
+                           total_files = VALUES(total_files),
+                           total_churn = VALUES(total_churn),
+                           total_insertions = VALUES(total_insertions),
+                           total_deletions = VALUES(total_deletions),
+                           first_commit_date = VALUES(first_commit_date),
+                           last_commit_date = VALUES(last_commit_date),
+                           active_authors_count = VALUES(active_authors_count),
+                           calculated_at = CURRENT_TIMESTAMP""",
+                    (repository_id, repository_id)
+                )
+
+                # Branch statistics
+                cur.execute(
+                    """INSERT INTO branch_statistics
+                       (branch_id, total_commits, total_churn, total_insertions, total_deletions,
+                        files_changed_count, first_commit_date, last_commit_date)
+                       SELECT
+                           b.id,
+                           COUNT(DISTINCT c.id),
+                           COALESCE(SUM(c.churn), 0),
+                           COALESCE(SUM(c.insertions), 0),
+                           COALESCE(SUM(c.deletions), 0),
+                           COUNT(DISTINCT fc.file_id),
+                           MIN(c.commit_date),
+                           MAX(c.commit_date)
+                       FROM branch b
+                       LEFT JOIN commit_branch cb ON cb.branch_id = b.id
+                       LEFT JOIN commit c ON c.id = cb.commit_id
+                       LEFT JOIN file_change fc ON fc.commit_id = c.id
+                       WHERE b.repository_id = %s
+                       GROUP BY b.id
+                       ON DUPLICATE KEY UPDATE
+                           total_commits = VALUES(total_commits),
+                           total_churn = VALUES(total_churn),
+                           total_insertions = VALUES(total_insertions),
+                           total_deletions = VALUES(total_deletions),
+                           files_changed_count = VALUES(files_changed_count),
+                           first_commit_date = VALUES(first_commit_date),
+                           last_commit_date = VALUES(last_commit_date),
+                           calculated_at = CURRENT_TIMESTAMP""",
+                    (repository_id,)
+                )
+
+                # Author statistics per repository
+                cur.execute(
+                    """INSERT INTO author_repository_statistics
+                       (author_id, repository_id, total_commits, total_churn, total_insertions,
+                        total_deletions, first_commit_date, last_commit_date)
+                       SELECT
+                           c.author_id,
+                           %s,
+                           COUNT(DISTINCT c.id),
+                           COALESCE(SUM(c.churn), 0),
+                           COALESCE(SUM(c.insertions), 0),
+                           COALESCE(SUM(c.deletions), 0),
+                           MIN(c.commit_date),
+                           MAX(c.commit_date)
+                       FROM commit c
+                       JOIN commit_branch cb ON cb.commit_id = c.id
+                       JOIN branch b ON b.id = cb.branch_id
+                       WHERE b.repository_id = %s
+                       GROUP BY c.author_id
+                       ON DUPLICATE KEY UPDATE
+                           total_commits = VALUES(total_commits),
+                           total_churn = VALUES(total_churn),
+                           total_insertions = VALUES(total_insertions),
+                           total_deletions = VALUES(total_deletions),
+                           first_commit_date = VALUES(first_commit_date),
+                           last_commit_date = VALUES(last_commit_date),
+                           calculated_at = CURRENT_TIMESTAMP""",
+                    (repository_id, repository_id)
+                )
