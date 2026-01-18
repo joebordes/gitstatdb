@@ -455,9 +455,9 @@ class DatabaseInserter:
                                 (commit_id, source_branch_id, target_branch_id, commit.commit_date)
                             )
 
-    def calculate_statistics(self, repository_id: int) -> None:
+    def calculate_repository_statistics(self, repository_id: int) -> None:
         """
-        Calculate and insert repository, branch, and author statistics.
+        Calculate and insert repository statistics only.
 
         Args:
             repository_id: Repository ID
@@ -504,6 +504,59 @@ class DatabaseInserter:
                     (repository_id, repository_id)
                 )
 
+    def calculate_branch_statistics(self, branch_id: int) -> None:
+        """
+        Calculate and insert statistics for a specific branch.
+
+        Args:
+            branch_id: Branch ID
+        """
+        with self.db.connection() as conn:
+            with conn.cursor() as cur:
+                # Branch statistics
+                cur.execute(
+                    """INSERT INTO branch_statistics
+                       (branch_id, total_commits, total_churn, total_insertions, total_deletions,
+                        files_changed_count, first_commit_date, last_commit_date)
+                       SELECT
+                           %s,
+                           COUNT(DISTINCT c.id),
+                           COALESCE(SUM(c.churn), 0),
+                           COALESCE(SUM(c.insertions), 0),
+                           COALESCE(SUM(c.deletions), 0),
+                           COUNT(DISTINCT fc.file_id),
+                           MIN(c.commit_date),
+                           MAX(c.commit_date)
+                       FROM branch b
+                       LEFT JOIN commit_branch cb ON cb.branch_id = b.id
+                       LEFT JOIN commit c ON c.id = cb.commit_id
+                       LEFT JOIN file_change fc ON fc.commit_id = c.id
+                       WHERE b.id = %s
+                       ON DUPLICATE KEY UPDATE
+                           total_commits = VALUES(total_commits),
+                           total_churn = VALUES(total_churn),
+                           total_insertions = VALUES(total_insertions),
+                           total_deletions = VALUES(total_deletions),
+                           files_changed_count = VALUES(files_changed_count),
+                           first_commit_date = VALUES(first_commit_date),
+                           last_commit_date = VALUES(last_commit_date),
+                           calculated_at = CURRENT_TIMESTAMP""",
+                    (branch_id, branch_id)
+                )
+
+    def calculate_statistics(self, repository_id: int) -> None:
+        """
+        Calculate and insert repository, branch, and author statistics.
+
+        Args:
+            repository_id: Repository ID
+        """
+        # Calculate repository statistics
+        self.calculate_repository_statistics(repository_id)
+
+        # Calculate all branch statistics for the repository
+        with self.db.connection() as conn:
+            with conn.cursor() as cur:
                 # Branch statistics
                 cur.execute(
                     """INSERT INTO branch_statistics

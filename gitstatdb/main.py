@@ -1,5 +1,6 @@
 """Main entry point for gitstatdb."""
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -25,7 +26,8 @@ def main():
 
     parser.add_argument(
         "repo_path",
-        help="Path to git repository"
+        nargs="?",
+        help="Path to git repository (optional only with --recalculate-statistics)"
     )
 
     parser.add_argument(
@@ -50,6 +52,24 @@ def main():
     )
 
     parser.add_argument(
+        "--recalculate-statistics",
+        action="store_true",
+        help="Force recalculation of all statistics (repository, branches, authors)"
+    )
+
+    parser.add_argument(
+        "--recalculate-repo-stats",
+        action="store_true",
+        help="Force recalculation of repository statistics only"
+    )
+
+    parser.add_argument(
+        "--recalculate-branch-stats",
+        metavar="BRANCH_NAME",
+        help="Force recalculation of statistics for a specific branch"
+    )
+
+    parser.add_argument(
         "--verbose", "-v",
         action="store_true",
         help="Verbose output"
@@ -57,7 +77,80 @@ def main():
 
     args = parser.parse_args()
 
-    # Validate repository path
+    # Handle statistics-only operations
+    if args.recalculate_statistics or args.recalculate_repo_stats or args.recalculate_branch_stats:
+        # For --recalculate-repo-stats and --recalculate-branch-stats, repo_path is required
+        if (args.recalculate_repo_stats or args.recalculate_branch_stats) and not args.repo_path:
+            parser.error("repo_path is required when using --recalculate-repo-stats or --recalculate-branch-stats")
+
+        # For --recalculate-statistics, repo_path is optional (uses current directory if not provided)
+        if not args.repo_path:
+            # Only allowed for --recalculate-statistics
+            if not args.recalculate_statistics:
+                parser.error("repo_path is required")
+            repo_path = Path(os.getcwd())
+        else:
+            repo_path = Path(args.repo_path).resolve()
+
+        if not repo_path.exists():
+            print(f"Error: Repository path does not exist: {repo_path}")
+            return 1
+
+        # Initialize database
+        try:
+            db = Database(connection_string=args.db_connection)
+            if args.verbose:
+                print("Connected to database")
+        except Exception as e:
+            print(f"Error connecting to database: {e}")
+            return 1
+
+        # Get repository ID
+        repo_name = os.path.basename(str(repo_path).rstrip("/"))
+        repo_result = db.execute_one("SELECT id FROM repository WHERE name = %s", (repo_name,))
+        if not repo_result:
+            print(f"Error: Repository '{repo_name}' not found in database")
+            print("Please import the repository first using: gitstatdb <repo_path>")
+            return 1
+        repo_id = repo_result[0]
+
+        inserter = DatabaseInserter(db)
+
+        # Handle different statistics recalculation options
+        if args.recalculate_statistics:
+            if args.verbose:
+                print("Recalculating all statistics...")
+            inserter.calculate_statistics(repo_id)
+            if args.verbose:
+                print("All statistics recalculated")
+        elif args.recalculate_repo_stats:
+            if args.verbose:
+                print("Recalculating repository statistics...")
+            inserter.calculate_repository_statistics(repo_id)
+            if args.verbose:
+                print("Repository statistics recalculated")
+        elif args.recalculate_branch_stats:
+            # Find branch ID
+            branch_result = db.execute_one(
+                "SELECT id FROM branch WHERE repository_id = %s AND name = %s",
+                (repo_id, args.recalculate_branch_stats)
+            )
+            if not branch_result:
+                print(f"Error: Branch '{args.recalculate_branch_stats}' not found in repository '{repo_name}'")
+                return 1
+            branch_id = branch_result[0]
+            if args.verbose:
+                print(f"Recalculating statistics for branch '{args.recalculate_branch_stats}'...")
+            inserter.calculate_branch_statistics(branch_id)
+            if args.verbose:
+                print(f"Branch statistics recalculated")
+
+        return 0
+
+    # Normal import mode - validate repository path
+    if not args.repo_path:
+        parser.error("repo_path is required for import mode")
+
     repo_path = Path(args.repo_path).resolve()
     if not repo_path.exists():
         print(f"Error: Repository path does not exist: {repo_path}")
