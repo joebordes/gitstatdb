@@ -1,6 +1,7 @@
 """Database connection and utility functions."""
 import os
 import hashlib
+from datetime import datetime as dt
 import mysql.connector  # type: ignore
 from contextlib import contextmanager
 from typing import Optional, Dict, List, Tuple
@@ -187,6 +188,86 @@ class Database:
                     (name, commercial_name, description, remote_origin, default_branch)
                 )
                 return cur.lastrowid
+
+    def get_last_commit_date(self, repository_id: int) -> Optional[dt]:
+        """
+        Get the date of the last commit for a repository.
+
+        Args:
+            repository_id: Repository ID
+
+        Returns:
+            Last commit date as datetime, or None if no commits exist
+        """
+        result = self.execute_one(
+            """SELECT MAX(c.commit_date)
+               FROM commit c
+               JOIN commit_branch cb ON cb.commit_id = c.id
+               JOIN branch b ON b.id = cb.branch_id
+               WHERE b.repository_id = %s""",
+            (repository_id,)
+        )
+
+        if result and result[0]:
+            return result[0]
+        return None
+
+    def get_existing_branches(self, repository_id: int) -> Dict[str, int]:
+        """
+        Get all existing branches for a repository.
+
+        Args:
+            repository_id: Repository ID
+
+        Returns:
+            Dictionary mapping branch names to branch IDs
+        """
+        results = self.execute(
+            "SELECT id, name FROM branch WHERE repository_id = %s",
+            (repository_id,)
+        )
+        return {name: branch_id for branch_id, name in results}
+
+    def get_branch_last_commit_date(self, branch_id: int) -> Optional[dt]:
+        """
+        Get the date of the last commit for a branch.
+
+        Args:
+            branch_id: Branch ID
+
+        Returns:
+            Last commit date as datetime, or None if no commits exist
+        """
+        result = self.execute_one(
+            """SELECT MAX(c.commit_date)
+               FROM commit c
+               JOIN commit_branch cb ON cb.commit_id = c.id
+               WHERE cb.branch_id = %s""",
+            (branch_id,)
+        )
+
+        if result and result[0]:
+            return result[0]
+        return None
+
+    def get_branch_last_update(self, branch_id: int) -> Optional[dt]:
+        """
+        Get the last update timestamp for a branch.
+
+        Args:
+            branch_id: Branch ID
+
+        Returns:
+            Last update timestamp, or None
+        """
+        result = self.execute_one(
+            "SELECT updated_at FROM branch WHERE id = %s",
+            (branch_id,)
+        )
+
+        if result and result[0]:
+            return result[0]
+        return None
 
     def get_or_create_file(self, repository_id: int, path: str) -> int:
         """

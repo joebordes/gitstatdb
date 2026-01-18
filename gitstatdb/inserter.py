@@ -188,7 +188,7 @@ class DatabaseInserter:
                              fc["insertions"], fc["deletions"], fc["old_path"])
                         )
 
-    def insert_branches(self, repository_id: int, branches: List[Branch], commits: List[Commit]) -> Dict[str, int]:
+    def insert_branches(self, repository_id: int, branches: List[Branch], commits: List[Commit], mark_deleted: bool = True) -> Dict[str, int]:
         """
         Insert branches and link them to commits.
 
@@ -196,12 +196,16 @@ class DatabaseInserter:
             repository_id: Repository ID
             branches: List of Branch objects
             commits: List of Commit objects (to get commit IDs)
+            mark_deleted: If True, mark branches not in the list as deleted
 
         Returns:
             Dictionary mapping branch names to branch IDs
         """
         branch_ids = {}
         commit_hash_to_id = {}
+
+        # Get existing branches from database
+        existing_branches = self.db.get_existing_branches(repository_id) if mark_deleted else {}
 
         # Build commit hash to ID mapping
         for commit in commits:
@@ -215,8 +219,12 @@ class DatabaseInserter:
             else:
                 commit_hash_to_id[commit.hash] = commit_id
 
+        # Track which branches we've seen
+        seen_branch_names = set()
+
         # Insert branches
         for branch in branches:
+            seen_branch_names.add(branch.name)
             author_id = None
             creation_date = None
 
@@ -229,9 +237,13 @@ class DatabaseInserter:
                     creation_date = commit_obj.author_date
 
             # Calculate branch statistics
+            # In incremental mode, we need to get all commits for the branch from DB
+            # For now, we'll update with current commits and recalculate stats later
             branch_commits = [c for c in commits if c.hash in branch.commit_hashes]
-            total_commits = len(branch_commits)
-            churn = sum(c.insertions + c.deletions for c in branch_commits)
+            # Note: total_commits and churn will be recalculated in calculate_statistics()
+            # We use a placeholder here that will be updated
+            total_commits = len(branch_commits)  # Temporary, will be recalculated
+            churn = sum(c.insertions + c.deletions for c in branch_commits)  # Temporary
 
             with self.db.connection() as conn:
                 with conn.cursor() as cur:
@@ -270,6 +282,44 @@ class DatabaseInserter:
                                    VALUES (%s, %s)""",
                                 commit_branch_data
                             )
+
+        # Mark deleted branches if requested
+        if mark_deleted and existing_branches:
+            deleted_branch_names = set(existing_branches.keys()) - seen_branch_names
+            if deleted_branch_names:
+                with self.db.connection() as conn:
+                    with conn.cursor() as cur:
+                        for branch_name in deleted_branch_names:
+                            branch_id = existing_branches[branch_name]
+
+                            # Try to get the last commit date for this branch
+                            # This is the best estimate of when the branch was deleted
+                            # (branch was likely deleted after its last commit)
+                            deletion_date = self.db.get_branch_last_commit_date(branch_id)
+
+                            # If no commits found, use the branch's last update time
+                            # (when we last saw this branch)
+                            if not deletion_date:
+                                deletion_date = self.db.get_branch_last_update(branch_id)
+
+                            # If still no date, use current timestamp as fallback
+                            if deletion_date:
+                                cur.execute(
+                                    """UPDATE branch
+                                       SET deleted = TRUE, deletion_date = %s, updated_at = CURRENT_TIMESTAMP
+                                       WHERE id = %s AND deleted = FALSE""",
+                                    (deletion_date, branch_id)
+                                )
+                            else:
+                                cur.execute(
+                                    """UPDATE branch
+                                       SET deleted = TRUE, deletion_date = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+                                       WHERE id = %s AND deleted = FALSE""",
+                                    (branch_id,)
+                                )
+                        deleted_count = cur.rowcount
+                        if deleted_count > 0:
+                            print(f"Marked {deleted_count} branch(es) as deleted: {', '.join(sorted(deleted_branch_names))}")
 
         return branch_ids
 

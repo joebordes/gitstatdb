@@ -66,13 +66,14 @@ class GitCollector:
         if not os.path.isdir(os.path.join(self.repo_path, ".git")):
             raise ValueError(f"Not a git repository: {self.repo_path}")
 
-    def _run_git(self, cmd: List[str], cwd: Optional[str] = None) -> str:
+    def _run_git(self, cmd: List[str], cwd: Optional[str] = None, quiet: bool = False) -> str:
         """
         Run a git command and return output.
 
         Args:
             cmd: Git command as list of strings
             cwd: Working directory (default: self.repo_path)
+            quiet: If True, suppress error output
 
         Returns:
             Command output as string
@@ -81,15 +82,30 @@ class GitCollector:
             cwd = self.repo_path
 
         try:
-            result = subprocess.run(
-                ["git"] + cmd,
-                cwd=cwd,
-                capture_output=True,
-                text=True,
-                check=True
-            )
+            if quiet:
+                # For quiet mode, redirect stderr to DEVNULL
+                result = subprocess.run(
+                    ["git"] + cmd,
+                    cwd=cwd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    check=True
+                )
+            else:
+                # For normal mode, capture both stdout and stderr
+                result = subprocess.run(
+                    ["git"] + cmd,
+                    cwd=cwd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    check=True
+                )
             return result.stdout.strip()
         except subprocess.CalledProcessError as e:
+            if quiet:
+                raise RuntimeError(f"Git command failed: {' '.join(cmd)}")
             raise RuntimeError(f"Git command failed: {' '.join(cmd)}\nError: {e.stderr}")
 
     def get_repository_info(self) -> Dict[str, any]:
@@ -284,12 +300,13 @@ class GitCollector:
 
         return file_changes
 
-    def get_all_commits(self, branch: Optional[str] = None) -> List[Commit]:
+    def get_all_commits(self, branch: Optional[str] = None, since_date: Optional[datetime.datetime] = None) -> List[Commit]:
         """
         Get all commits from repository or a specific branch.
 
         Args:
             branch: Branch name (None for all branches)
+            since_date: Only get commits since this date (for incremental updates)
 
         Returns:
             List of Commit objects
@@ -297,26 +314,42 @@ class GitCollector:
         commits = []
 
         try:
-            # Get all commit hashes
-            if branch:
-                commit_hashes = self._run_git(["rev-list", branch]).split("\n")
-            else:
-                commit_hashes = self._run_git(["rev-list", "--all"]).split("\n")
+            # Build rev-list command
+            cmd = ["rev-list"]
 
+            # Add date filter if provided
+            if since_date:
+                # Format date as YYYY-MM-DD HH:MM:SS for git
+                date_str = since_date.strftime("%Y-%m-%d %H:%M:%S")
+                cmd.extend(["--since", date_str])
+
+            # Add branch or all branches
+            if branch:
+                cmd.append(branch)
+            else:
+                cmd.append("--all")
+
+            commit_hashes = self._run_git(cmd).split("\n")
             commit_hashes = [h.strip() for h in commit_hashes if h.strip()]
 
             for commit_hash in commit_hashes:
                 commit = self._get_commit_info(commit_hash)
                 if commit:
+                    # Double-check date filter (git --since can be imprecise)
+                    if since_date and commit.commit_date <= since_date:
+                        continue
                     commits.append(commit)
         except RuntimeError as e:
             print(f"Warning: Failed to get commits: {e}")
 
         return commits
 
-    def get_all_branches(self) -> List[Branch]:
+    def get_all_branches(self, fetch_remotes: bool = True) -> List[Branch]:
         """
         Get all branches (local and remote).
+
+        Args:
+            fetch_remotes: If True, fetch remote updates before listing branches
 
         Returns:
             List of Branch objects
@@ -324,7 +357,15 @@ class GitCollector:
         branches = []
 
         try:
-            # Get all branch refs
+            # Fetch remote updates to get latest branch state
+            if fetch_remotes:
+                try:
+                    self._run_git(["fetch", "--prune", "--quiet"], quiet=True)
+                except RuntimeError:
+                    # If fetch fails (e.g., no remote), continue anyway
+                    pass
+
+            # Get all branch refs (both local and remote)
             output = self._run_git(["for-each-ref", "--format=%(refname:short)|%(objectname)", "refs/heads/", "refs/remotes/"])
 
             default_branch = None
@@ -341,14 +382,23 @@ class GitCollector:
 
                 refname, commit_hash = line.split("|", 1)
 
-                # Skip remote tracking branches that have local equivalents
-                if refname.startswith("origin/"):
-                    local_name = refname.replace("origin/", "")
-                    if local_name in seen_branches:
-                        continue
-                    refname = local_name
+                # Handle remote tracking branches
+                # Extract branch name from remote ref (e.g., "origin/feature" -> "feature")
+                if "/" in refname:
+                    # This is a remote branch (e.g., "origin/feature" or "remotes/origin/feature")
+                    parts = refname.split("/")
+                    # Skip "origin", "remotes", etc. and get the actual branch name
+                    branch_name = "/".join(parts[1:]) if len(parts) > 1 else refname
 
-                seen_branches.add(refname)
+                    # Skip if we already have a local branch with the same name
+                    if branch_name in seen_branches:
+                        continue
+                else:
+                    # This is a local branch
+                    branch_name = refname
+
+                seen_branches.add(branch_name)
+                refname = branch_name  # Use normalized branch name
 
                 # Get all commits for this branch
                 try:

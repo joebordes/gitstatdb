@@ -113,11 +113,24 @@ def main():
         print(f"Error inserting repository: {e}")
         return 1
 
-    # Collect commits
-    if args.verbose:
-        print("Collecting commits...")
+    # Check if repository already exists and get last commit date for incremental updates
+    last_commit_date = None
     try:
-        commits = collector.get_all_commits()
+        last_commit_date = db.get_last_commit_date(repo_id)
+        if last_commit_date and args.verbose:
+            print(f"Incremental mode: Last commit date was {last_commit_date}")
+    except Exception as e:
+        if args.verbose:
+            print(f"Could not determine last commit date: {e}")
+
+    # Collect commits (incremental if repository exists)
+    if args.verbose:
+        if last_commit_date:
+            print(f"Collecting new commits since {last_commit_date}...")
+        else:
+            print("Collecting all commits...")
+    try:
+        commits = collector.get_all_commits(since_date=last_commit_date)
         if args.verbose:
             print(f"Found {len(commits)} commits")
     except Exception as e:
@@ -146,13 +159,16 @@ def main():
         print(f"Error collecting branches: {e}")
         return 1
 
-    # Insert branches
+    # Insert branches (mark deleted if incremental mode)
     if args.verbose:
         print("Inserting branches...")
     try:
-        branch_ids = inserter.insert_branches(repo_id, branches, commits)
+        mark_deleted = last_commit_date is not None  # Only mark deleted in incremental mode
+        branch_ids = inserter.insert_branches(repo_id, branches, commits, mark_deleted=mark_deleted)
         if args.verbose:
-            print(f"Inserted {len(branch_ids)} branches")
+            print(f"Processed {len(branch_ids)} branches")
+            if mark_deleted:
+                print("(Deleted branches will be marked if any)")
     except Exception as e:
         print(f"Error inserting branches: {e}")
         return 1
@@ -190,14 +206,18 @@ def main():
         print(f"Error inserting merge information: {e}")
         return 1
 
-    # Calculate statistics
+    # Calculate statistics (only if there were new commits or in full mode)
     if not args.skip_statistics:
         if args.verbose:
-            print("Calculating statistics...")
+            if last_commit_date and len(commits) == 0:
+                print("No new commits, skipping statistics recalculation")
+            else:
+                print("Calculating statistics...")
         try:
-            inserter.calculate_statistics(repo_id)
-            if args.verbose:
-                print("Statistics calculated")
+            if not last_commit_date or len(commits) > 0:
+                inserter.calculate_statistics(repo_id)
+                if args.verbose:
+                    print("Statistics calculated")
         except Exception as e:
             print(f"Error calculating statistics: {e}")
             return 1
