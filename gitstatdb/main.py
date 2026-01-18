@@ -2,9 +2,19 @@
 import argparse
 import sys
 from pathlib import Path
-from .db import Database
-from .git_collector import GitCollector
-from .inserter import DatabaseInserter
+
+# Support both module and direct execution
+try:
+    from .db import Database
+    from .git_collector import GitCollector
+    from .inserter import DatabaseInserter
+except ImportError:
+    # Allow direct execution: python gitstatdb/main.py
+    import os
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from gitstatdb.db import Database
+    from gitstatdb.git_collector import GitCollector
+    from gitstatdb.inserter import DatabaseInserter
 
 
 def main():
