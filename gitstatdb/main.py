@@ -2,6 +2,7 @@
 import argparse
 import os
 import sys
+import time
 from pathlib import Path
 
 # Support both module and direct execution
@@ -185,6 +186,7 @@ def main():
     # Collect repository information
     if args.verbose:
         print("Collecting repository information...")
+    repo_start_time = time.time()
     try:
         repo_info = collector.get_repository_info()
         if args.commercial_name:
@@ -206,6 +208,12 @@ def main():
         print(f"Error inserting repository: {e}")
         return 1
 
+    if args.verbose:
+        repo_elapsed = time.time() - repo_start_time
+        minutes = int(repo_elapsed // 60)
+        seconds = int(repo_elapsed % 60)
+        print(f"Repository processing completed in {minutes}m {seconds}s")
+
     # Check if repository already exists and get last commit date for incremental updates
     last_commit_date = None
     try:
@@ -222,6 +230,7 @@ def main():
             print(f"Collecting new commits since {last_commit_date}...")
         else:
             print("Collecting all commits...")
+    commits_start_time = time.time()
     try:
         commits = collector.get_all_commits(since_date=last_commit_date)
         if args.verbose:
@@ -241,9 +250,16 @@ def main():
         print(f"Error inserting commits: {e}")
         return 1
 
+    if args.verbose:
+        commits_elapsed = time.time() - commits_start_time
+        minutes = int(commits_elapsed // 60)
+        seconds = int(commits_elapsed % 60)
+        print(f"Commits processing completed in {minutes}m {seconds}s")
+
     # Collect branches
     if args.verbose:
         print("Collecting branches...")
+    branches_start_time = time.time()
     try:
         branches = collector.get_all_branches()
         if args.verbose:
@@ -266,9 +282,16 @@ def main():
         print(f"Error inserting branches: {e}")
         return 1
 
+    if args.verbose:
+        branches_elapsed = time.time() - branches_start_time
+        minutes = int(branches_elapsed // 60)
+        seconds = int(branches_elapsed % 60)
+        print(f"Branches processing completed in {minutes}m {seconds}s")
+
     # Collect tags
     if args.verbose:
         print("Collecting tags...")
+    tags_start_time = time.time()
     try:
         tags = collector.get_all_tags()
         if args.verbose:
@@ -288,9 +311,16 @@ def main():
         print(f"Error inserting tags: {e}")
         return 1
 
+    if args.verbose:
+        tags_elapsed = time.time() - tags_start_time
+        minutes = int(tags_elapsed // 60)
+        seconds = int(tags_elapsed % 60)
+        print(f"Tags processing completed in {minutes}m {seconds}s")
+
     # Insert merge information
     if args.verbose:
         print("Inserting merge information...")
+    merges_start_time = time.time()
     try:
         inserter.insert_merge_info(repo_id, commits, branch_ids)
         if args.verbose:
@@ -299,6 +329,12 @@ def main():
         print(f"Error inserting merge information: {e}")
         return 1
 
+    if args.verbose:
+        merges_elapsed = time.time() - merges_start_time
+        minutes = int(merges_elapsed // 60)
+        seconds = int(merges_elapsed % 60)
+        print(f"Merges processing completed in {minutes}m {seconds}s")
+
     # Calculate statistics (only if there were new commits or in full mode)
     if not args.skip_statistics:
         if args.verbose:
@@ -306,6 +342,7 @@ def main():
                 print("No new commits, skipping statistics recalculation")
             else:
                 print("Calculating statistics...")
+        stats_start_time = time.time()
         try:
             if not last_commit_date or len(commits) > 0:
                 inserter.calculate_statistics(repo_id)
@@ -315,8 +352,17 @@ def main():
             print(f"Error calculating statistics: {e}")
             return 1
 
+        if args.verbose and (not last_commit_date or len(commits) > 0):
+            stats_elapsed = time.time() - stats_start_time
+            minutes = int(stats_elapsed // 60)
+            seconds = int(stats_elapsed % 60)
+            print(f"Statistics calculation completed in {minutes}m {seconds}s")
+
     if args.verbose:
-        print("Done!")
+        total_elapsed = time.time() - repo_start_time
+        minutes = int(total_elapsed // 60)
+        seconds = int(total_elapsed % 60)
+        print(f"ETL process done in {minutes}m {seconds}s")
 
     return 0
 
