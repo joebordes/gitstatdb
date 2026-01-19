@@ -2,12 +2,16 @@
 from typing import Dict, List, Optional, Set, Tuple
 from datetime import datetime
 import json
+import hashlib
 from .db import Database
 from .git_collector import Commit, Branch, Tag, Author
 
 
 class DatabaseInserter:
     """Inserts collected git data into the database."""
+
+    # Batch size for database operations to avoid memory issues
+    BATCH_SIZE = 4000
 
     def __init__(self, db: Database):
         """
@@ -87,6 +91,79 @@ class DatabaseInserter:
             self.file_cache[key] = self.db.get_or_create_file(repository_id, path)
         return self.file_cache[key]
 
+    def _batch_create_files(self, repository_id: int, file_paths: set) -> None:
+        """
+        Batch create files in the database.
+
+        Args:
+            repository_id: Repository ID
+            file_paths: Set of file paths to create
+        """
+        if not file_paths:
+            return
+
+        # Check which files already exist
+        path_hashes = {hashlib.sha256(path.encode('utf-8')).hexdigest(): path for path in file_paths}
+        existing_files = {}
+
+        # Batch fetch existing files
+        with self.db.connection() as conn:
+            with conn.cursor() as cur:
+                for i in range(0, len(path_hashes), self.BATCH_SIZE):
+                    hash_batch = list(path_hashes.keys())[i:i + self.BATCH_SIZE]
+                    placeholders = ','.join(['%s'] * len(hash_batch))
+                    cur.execute(
+                        f"""SELECT id, path_hash, path FROM file
+                            WHERE repository_id = %s AND path_hash IN ({placeholders})""",
+                        (repository_id,) + tuple(hash_batch)
+                    )
+                    for file_id, path_hash, path in cur.fetchall():
+                        existing_files[path_hash] = (file_id, path)
+
+        # Prepare new files to insert
+        new_files = []
+        for path in file_paths:
+            path_hash = hashlib.sha256(path.encode('utf-8')).hexdigest()
+            if path_hash not in existing_files:
+                # Extract extension
+                extension = None
+                if "." in path:
+                    parts = path.rsplit(".", 1)
+                    if len(parts) == 2 and len(parts[1]) <= 20:
+                        extension = parts[1]
+                new_files.append((repository_id, path, path_hash, extension))
+
+        # Batch insert new files
+        if new_files:
+            with self.db.connection() as conn:
+                with conn.cursor() as cur:
+                    for i in range(0, len(new_files), self.BATCH_SIZE):
+                        batch = new_files[i:i + self.BATCH_SIZE]
+                        cur.executemany(
+                            "INSERT INTO file (repository_id, path, path_hash, extension) VALUES (%s, %s, %s, %s)",
+                            batch
+                        )
+                    # Fetch IDs of newly inserted files
+                    if new_files:
+                        new_path_hashes = [f[2] for f in new_files]  # path_hash is at index 2
+                        for i in range(0, len(new_path_hashes), self.BATCH_SIZE):
+                            hash_batch = new_path_hashes[i:i + self.BATCH_SIZE]
+                            placeholders = ','.join(['%s'] * len(hash_batch))
+                            cur.execute(
+                                f"""SELECT id, path_hash, path FROM file
+                                    WHERE repository_id = %s AND path_hash IN ({placeholders})""",
+                                (repository_id,) + tuple(hash_batch)
+                            )
+                            for file_id, path_hash, path in cur.fetchall():
+                                existing_files[path_hash] = (file_id, path)
+
+        # Populate cache
+        for path in file_paths:
+            path_hash = hashlib.sha256(path.encode('utf-8')).hexdigest()
+            if path_hash in existing_files:
+                file_id, _ = existing_files[path_hash]
+                self.file_cache[(repository_id, path)] = file_id
+
     def insert_commits(self, repository_id: int, commits: List[Commit]) -> None:
         """
         Insert commits into database.
@@ -98,8 +175,30 @@ class DatabaseInserter:
         commit_data = []
         file_change_data = []
 
+        # Collect unique authors first to batch create them
+        unique_authors = set()
         for commit in commits:
-            # Get author and committer IDs
+            unique_authors.add((commit.author.name, commit.author.email))
+            unique_authors.add((commit.committer.name, commit.committer.email))
+
+        # Batch create missing authors
+        for name, email in unique_authors:
+            if (name, email) not in self.author_cache:
+                self._get_or_create_author(name, email)
+
+        # Collect all unique file paths first for batch creation
+        unique_file_paths = set()
+        for commit in commits:
+            for fc in commit.file_changes:
+                unique_file_paths.add(fc["path"])
+                if fc.get("old_path"):
+                    unique_file_paths.add(fc["old_path"])
+
+        # Batch create all files
+        self._batch_create_files(repository_id, unique_file_paths)
+
+        for commit in commits:
+            # Get author and committer IDs (now from cache)
             author_id = self._get_or_create_author(commit.author.name, commit.author.email)
             committer_id = self._get_or_create_author(commit.committer.name, commit.committer.email)
 
@@ -123,7 +222,7 @@ class DatabaseInserter:
                 parent_hashes_json
             ))
 
-            # Prepare file change data (will be inserted after commits)
+            # Prepare file change data (files are now in cache from batch creation)
             for fc in commit.file_changes:
                 file_id = self._get_or_create_file(repository_id, fc["path"])
                 file_change_data.append({
@@ -135,12 +234,16 @@ class DatabaseInserter:
                     "old_path": fc.get("old_path")
                 })
 
-        # Insert commits
+        # Insert commits in batches to avoid memory issues
         if commit_data:
             with self.db.connection() as conn:
                 with conn.cursor() as cur:
-                    for data in commit_data:
-                        cur.execute(
+                    # Process commits in chunks
+                    for i in range(0, len(commit_data), self.BATCH_SIZE):
+                        batch = commit_data[i:i + self.BATCH_SIZE]
+
+                        # Batch insert commits using executemany
+                        cur.executemany(
                             """INSERT INTO commit
                                (hash, author_id, committer_id, message, creation_date, commit_date,
                                churn, files_changed, insertions, deletions, is_merge, parent_hashes)
@@ -157,36 +260,70 @@ class DatabaseInserter:
                                    deletions = VALUES(deletions),
                                    is_merge = VALUES(is_merge),
                                    parent_hashes = VALUES(parent_hashes)""",
-                            data
+                            batch
                         )
-                        # Get the commit ID (either newly inserted or existing)
-                        cur.execute("SELECT id FROM commit WHERE hash = %s", (data[0],))
-                        result = cur.fetchone()
-                        if result:
-                            self.commit_cache[data[0]] = result[0]
 
-        # Insert file changes
+                    # Batch fetch ALL commit IDs after all inserts (much faster than per-batch)
+                    commit_hashes = [data[0] for data in commit_data]
+                    if commit_hashes:
+                        # Process in chunks to avoid SQL parameter limits
+                        for i in range(0, len(commit_hashes), self.BATCH_SIZE):
+                            hash_batch = commit_hashes[i:i + self.BATCH_SIZE]
+                            placeholders = ','.join(['%s'] * len(hash_batch))
+                            cur.execute(
+                                f"SELECT id, hash FROM commit WHERE hash IN ({placeholders})",
+                                hash_batch
+                            )
+                            for commit_id, commit_hash in cur.fetchall():
+                                self.commit_cache[commit_hash] = commit_id
+                # Connection context manager commits automatically
+
+        # Insert file changes in batches to avoid memory issues
         if file_change_data:
-            with self.db.connection() as conn:
-                with conn.cursor() as cur:
-                    for fc in file_change_data:
-                        commit_id = self.commit_cache.get(fc["commit_hash"])
-                        if not commit_id:
-                            cur.execute("SELECT id FROM commit WHERE hash = %s", (fc["commit_hash"],))
-                            result = cur.fetchone()
-                            if result:
-                                commit_id = result[0]
-                                self.commit_cache[fc["commit_hash"]] = commit_id
-                            else:
-                                continue
+            # First, batch fetch any missing commit IDs (in chunks)
+            missing_hashes = [fc["commit_hash"] for fc in file_change_data
+                            if fc["commit_hash"] not in self.commit_cache]
+            if missing_hashes:
+                with self.db.connection() as conn:
+                    with conn.cursor() as cur:
+                        # Process missing hashes in chunks
+                        for i in range(0, len(missing_hashes), self.BATCH_SIZE):
+                            hash_batch = missing_hashes[i:i + self.BATCH_SIZE]
+                            placeholders = ','.join(['%s'] * len(hash_batch))
+                            cur.execute(
+                                f"SELECT id, hash FROM commit WHERE hash IN ({placeholders})",
+                                hash_batch
+                            )
+                            for commit_id, commit_hash in cur.fetchall():
+                                self.commit_cache[commit_hash] = commit_id
 
-                        cur.execute(
-                            """INSERT IGNORE INTO file_change
-                               (commit_id, file_id, change_type, insertions, deletions, old_path)
-                               VALUES (%s, %s, %s, %s, %s, %s)""",
-                            (commit_id, fc["file_id"], fc["change_type"],
-                             fc["insertions"], fc["deletions"], fc["old_path"])
-                        )
+            # Prepare batch insert data (only for file changes with valid commit IDs)
+            batch_file_changes = []
+            for fc in file_change_data:
+                commit_id = self.commit_cache.get(fc["commit_hash"])
+                if commit_id:
+                    batch_file_changes.append((
+                        commit_id,
+                        fc["file_id"],
+                        fc["change_type"],
+                        fc["insertions"],
+                        fc["deletions"],
+                        fc.get("old_path")
+                    ))
+
+            # Batch insert file changes in chunks
+            if batch_file_changes:
+                with self.db.connection() as conn:
+                    with conn.cursor() as cur:
+                        for i in range(0, len(batch_file_changes), self.BATCH_SIZE):
+                            batch = batch_file_changes[i:i + self.BATCH_SIZE]
+                            cur.executemany(
+                                """INSERT IGNORE INTO file_change
+                                   (commit_id, file_id, change_type, insertions, deletions, old_path)
+                                   VALUES (%s, %s, %s, %s, %s, %s)""",
+                                batch
+                            )
+                # Connection context manager commits automatically
 
     def insert_branches(self, repository_id: int, branches: List[Branch], commits: List[Commit], mark_deleted: bool = True) -> Dict[str, int]:
         """
@@ -207,22 +344,30 @@ class DatabaseInserter:
         # Get existing branches from database
         existing_branches = self.db.get_existing_branches(repository_id) if mark_deleted else {}
 
-        # Build commit hash to ID mapping
+        # Build commit hash to ID mapping (batch fetch missing ones)
+        missing_hashes = [c.hash for c in commits if c.hash not in self.commit_cache]
+        if missing_hashes:
+            # Batch fetch missing commit IDs
+            placeholders = ','.join(['%s'] * len(missing_hashes))
+            results = self.db.execute(
+                f"SELECT id, hash FROM commit WHERE hash IN ({placeholders})",
+                tuple(missing_hashes)
+            )
+            for commit_id, commit_hash in results:
+                self.commit_cache[commit_hash] = commit_id
+
+        # Build mapping from cache
         for commit in commits:
             commit_id = self.commit_cache.get(commit.hash)
-            if not commit_id:
-                result = self.db.execute_one("SELECT id FROM commit WHERE hash = %s", (commit.hash,))
-                if result:
-                    commit_id = result[0]
-                    self.commit_cache[commit.hash] = commit_id
-                    commit_hash_to_id[commit.hash] = commit_id
-            else:
+            if commit_id:
                 commit_hash_to_id[commit.hash] = commit_id
 
         # Track which branches we've seen
         seen_branch_names = set()
 
-        # Insert branches
+        # Prepare branch data
+        branch_insert_data = []
+
         for branch in branches:
             seen_branch_names.add(branch.name)
             author_id = None
@@ -236,52 +381,97 @@ class DatabaseInserter:
                     author_id = self._get_or_create_author(commit_obj.author.name, commit_obj.author.email)
                     creation_date = commit_obj.author_date
 
-            # Calculate branch statistics
-            # In incremental mode, we need to get all commits for the branch from DB
-            # For now, we'll update with current commits and recalculate stats later
-            branch_commits = [c for c in commits if c.hash in branch.commit_hashes]
-            # Note: total_commits and churn will be recalculated in calculate_statistics()
-            # We use a placeholder here that will be updated
-            total_commits = len(branch_commits)  # Temporary, will be recalculated
-            churn = sum(c.insertions + c.deletions for c in branch_commits)  # Temporary
+            # Don't calculate churn here - it's too slow. Will be calculated with SQL after insertion.
+            # total_commits will also be recalculated in calculate_statistics()
+            branch_insert_data.append((
+                branch.name, repository_id, 0, 0, author_id,  # total_commits=0, churn=0 (temporary)
+                creation_date, branch.is_default, branch.is_deleted
+            ))
 
+        # Batch insert branches (in chunks if needed)
+        if branch_insert_data:
             with self.db.connection() as conn:
                 with conn.cursor() as cur:
-                    cur.execute(
-                        """INSERT INTO branch
-                           (name, repository_id, total_commits, churn, author_id, creation_date, is_default, deleted)
-                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                           ON DUPLICATE KEY UPDATE
-                               total_commits = VALUES(total_commits),
-                               churn = VALUES(churn),
-                               author_id = COALESCE(VALUES(author_id), branch.author_id),
-                               creation_date = COALESCE(VALUES(creation_date), branch.creation_date),
-                               is_default = VALUES(is_default),
-                               updated_at = CURRENT_TIMESTAMP""",
-                        (branch.name, repository_id, total_commits, churn, author_id,
-                         creation_date, branch.is_default, branch.is_deleted)
+                    # Process branches in chunks
+                    for i in range(0, len(branch_insert_data), self.BATCH_SIZE):
+                        batch = branch_insert_data[i:i + self.BATCH_SIZE]
+                        cur.executemany(
+                            """INSERT INTO branch
+                               (name, repository_id, total_commits, churn, author_id, creation_date, is_default, deleted)
+                               VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                               ON DUPLICATE KEY UPDATE
+                                   total_commits = VALUES(total_commits),
+                                   churn = VALUES(churn),
+                                   author_id = COALESCE(VALUES(author_id), branch.author_id),
+                                   creation_date = COALESCE(VALUES(creation_date), branch.creation_date),
+                                   is_default = VALUES(is_default),
+                                   updated_at = CURRENT_TIMESTAMP""",
+                            batch
+                        )
+                # Connection context manager commits automatically
+
+                    # Batch fetch branch IDs (in chunks if needed)
+                    branch_names = [b.name for b in branches]
+                    for i in range(0, len(branch_names), self.BATCH_SIZE):
+                        name_batch = branch_names[i:i + self.BATCH_SIZE]
+                        placeholders = ','.join(['%s'] * len(name_batch))
+                        cur.execute(
+                            f"""SELECT id, name FROM branch
+                                WHERE repository_id = %s AND name IN ({placeholders})""",
+                            (repository_id,) + tuple(name_batch)
+                        )
+                        for branch_id, branch_name in cur.fetchall():
+                            branch_ids[branch_name] = branch_id
+
+        # Process commit-branch links in batches - don't build huge list in memory
+        # Process branches in chunks, generating and inserting links immediately
+        # Commit after each batch to keep transaction size small
+        batch_links = []
+        for branch in branches:
+            branch_id = branch_ids.get(branch.name)
+            if branch_id:
+                for commit_hash in branch.commit_hashes:
+                    commit_id = commit_hash_to_id.get(commit_hash)
+                    if commit_id:
+                        batch_links.append((commit_id, branch_id))
+
+                        # Insert and commit when batch is full
+                        if len(batch_links) >= self.BATCH_SIZE:
+                            with self.db.connection() as conn:
+                                with conn.cursor() as cur:
+                                    cur.executemany(
+                                        """INSERT IGNORE INTO commit_branch (commit_id, branch_id)
+                                           VALUES (%s, %s)""",
+                                        batch_links
+                                    )
+                                # Connection context manager commits automatically
+                            batch_links = []
+
+        # Insert remaining links
+        if batch_links:
+            with self.db.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        """INSERT IGNORE INTO commit_branch (commit_id, branch_id)
+                           VALUES (%s, %s)""",
+                        batch_links
                     )
-                    # Get branch ID
-                    cur.execute("SELECT id FROM branch WHERE repository_id = %s AND name = %s",
-                               (repository_id, branch.name))
-                    result = cur.fetchone()
-                    if result:
-                        branch_id = result[0]
-                        branch_ids[branch.name] = branch_id
+                # Connection context manager commits automatically
 
-                        # Link commits to branch
-                        commit_branch_data = []
-                        for commit_hash in branch.commit_hashes:
-                            commit_id = commit_hash_to_id.get(commit_hash)
-                            if commit_id:
-                                commit_branch_data.append((commit_id, branch_id))
-
-                        if commit_branch_data:
-                            cur.executemany(
-                                """INSERT IGNORE INTO commit_branch (commit_id, branch_id)
-                                   VALUES (%s, %s)""",
-                                commit_branch_data
-                            )
+        # Update branch churn using SQL (much faster than Python loop)
+        with self.db.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    UPDATE branch b
+                    SET churn = (
+                        SELECT COALESCE(SUM(c.insertions + c.deletions), 0)
+                        FROM commit_branch cb
+                        JOIN commit c ON c.id = cb.commit_id
+                        WHERE cb.branch_id = b.id
+                    )
+                    WHERE b.repository_id = %s
+                """, (repository_id,))
+                # Connection context manager commits automatically
 
         # Mark deleted branches if requested
         if mark_deleted and existing_branches:
