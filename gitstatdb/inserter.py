@@ -557,12 +557,23 @@ class DatabaseInserter:
         """
         Insert merge information.
 
+        Optimized version that pre-fetches commit-branch relationships and batch inserts.
+
         Args:
             repository_id: Repository ID
             commits: List of Commit objects
             branch_ids: Dictionary mapping branch names to branch IDs
         """
         merge_commits = [c for c in commits if c.is_merge]
+        if not merge_commits:
+            return
+
+        # Get all merge commit IDs
+        merge_commit_ids = {}
+        merge_commit_data = {}  # commit_id -> (commit_hash, commit_date, parent_hashes)
+
+        # Collect all parent hashes we need to look up
+        all_parent_hashes = set()
 
         for commit in merge_commits:
             commit_id = self.commit_cache.get(commit.hash)
@@ -573,11 +584,11 @@ class DatabaseInserter:
                 else:
                     continue
 
-            # Try to determine source and target branches
-            # This is heuristic - we look at which branches contain the parent commits
-            # Get parent hashes from JSON if stored
+            merge_commit_ids[commit.hash] = commit_id
+
+            # Get parent hashes
             parent_hashes = commit.parent_hashes
-            if not parent_hashes and commit_id:
+            if not parent_hashes:
                 # Try to get from database
                 result = self.db.execute_one(
                     "SELECT parent_hashes FROM commit WHERE id = %s", (commit_id,)
@@ -589,72 +600,100 @@ class DatabaseInserter:
                         parent_hashes = []
 
             if parent_hashes and len(parent_hashes) >= 2:
-                parent1 = parent_hashes[0]
-                parent2 = parent_hashes[1]
+                merge_commit_data[commit_id] = (commit.hash, commit.commit_date, parent_hashes)
+                all_parent_hashes.add(parent_hashes[0])
+                all_parent_hashes.add(parent_hashes[1])
 
-                # Find branches containing each parent
-                parent1_branches = []
-                parent2_branches = []
+        if not all_parent_hashes:
+            return
 
-                for branch_name, branch_id in branch_ids.items():
-                    result = self.db.execute_one(
-                        """SELECT cb.branch_id FROM commit_branch cb
-                           JOIN commit c ON c.id = cb.commit_id
-                           WHERE c.hash = %s AND cb.branch_id = %s""",
-                        (parent1, branch_id)
+        # Pre-fetch all commit-branch relationships for parent commits in batches
+        # This replaces the nested loop with individual queries
+        commit_hash_to_branches: Dict[str, Set[int]] = {ph: set() for ph in all_parent_hashes}
+
+        parent_hash_list = list(all_parent_hashes)
+        for i in range(0, len(parent_hash_list), self.BATCH_SIZE):
+            hash_batch = parent_hash_list[i:i + self.BATCH_SIZE]
+            placeholders = ','.join(['%s'] * len(hash_batch))
+
+            with self.db.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"""SELECT c.hash, cb.branch_id
+                            FROM commit_branch cb
+                            JOIN commit c ON c.id = cb.commit_id
+                            WHERE c.hash IN ({placeholders})""",
+                        tuple(hash_batch)
                     )
-                    if result:
-                        parent1_branches.append(branch_id)
+                    for commit_hash, branch_id in cur.fetchall():
+                        if commit_hash in commit_hash_to_branches:
+                            commit_hash_to_branches[commit_hash].add(branch_id)
 
-                    result = self.db.execute_one(
-                        """SELECT cb.branch_id FROM commit_branch cb
-                           JOIN commit c ON c.id = cb.commit_id
-                           WHERE c.hash = %s AND cb.branch_id = %s""",
-                        (parent2, branch_id)
+        # Determine main/master branch IDs for heuristic
+        main_branch_ids = set()
+        for branch_name, branch_id in branch_ids.items():
+            if branch_name in ["main", "master"]:
+                main_branch_ids.add(branch_id)
+
+        # Process merges and batch insert
+        batch_merges = []
+        for commit_id, (commit_hash, commit_date, parent_hashes) in merge_commit_data.items():
+            parent1 = parent_hashes[0]
+            parent2 = parent_hashes[1]
+
+            parent1_branches = commit_hash_to_branches.get(parent1, set())
+            parent2_branches = commit_hash_to_branches.get(parent2, set())
+
+            # Heuristic: target is usually main/master, source is the other
+            target_branch_id = None
+            source_branch_id = None
+
+            # Check if main/master is in parent1 branches
+            for main_id in main_branch_ids:
+                if main_id in parent1_branches:
+                    target_branch_id = main_id
+                    source_branch_id = next((b for b in parent2_branches if b != main_id), None)
+                    break
+                elif main_id in parent2_branches:
+                    target_branch_id = main_id
+                    source_branch_id = next((b for b in parent1_branches if b != main_id), None)
+                    break
+
+            # Fallback: use first branch as target
+            if not target_branch_id and parent1_branches and parent2_branches:
+                target_branch_id = next(iter(parent1_branches))
+                source_branch_id = next((b for b in parent2_branches if b != target_branch_id),
+                                       next(iter(parent2_branches)) if parent2_branches else None)
+
+            if target_branch_id and source_branch_id:
+                batch_merges.append((commit_id, source_branch_id, target_branch_id, commit_date))
+
+        # Batch insert merges with commits after each batch
+        for i in range(0, len(batch_merges), self.BATCH_SIZE):
+            merge_batch = batch_merges[i:i + self.BATCH_SIZE]
+            with self.db.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        """INSERT IGNORE INTO merge
+                           (merge_commit_id, source_branch_id, target_branch_id, merge_date)
+                           VALUES (%s, %s, %s, %s)""",
+                        merge_batch
                     )
-                    if result:
-                        parent2_branches.append(branch_id)
-
-                # Heuristic: target is usually main/master, source is the other
-                target_branch_id = None
-                source_branch_id = None
-
-                for branch_name, branch_id in branch_ids.items():
-                    if branch_name in ["main", "master"] and branch_id in parent1_branches:
-                        target_branch_id = branch_id
-                        source_branch_id = next((b for b in parent2_branches if b != branch_id), None)
-                        break
-                    elif branch_name in ["main", "master"] and branch_id in parent2_branches:
-                        target_branch_id = branch_id
-                        source_branch_id = next((b for b in parent1_branches if b != branch_id), None)
-                        break
-
-                if not target_branch_id and parent1_branches and parent2_branches:
-                    # Fallback: use first branch as target
-                    target_branch_id = parent1_branches[0]
-                    source_branch_id = next((b for b in parent2_branches if b != target_branch_id),
-                                           parent2_branches[0] if parent2_branches else None)
-
-                if target_branch_id and source_branch_id:
-                    with self.db.connection() as conn:
-                        with conn.cursor() as cur:
-                            cur.execute(
-                                """INSERT IGNORE INTO merge
-                                   (merge_commit_id, source_branch_id, target_branch_id, merge_date)
-                                   VALUES (%s, %s, %s, %s)""",
-                                (commit_id, source_branch_id, target_branch_id, commit.commit_date)
-                            )
+                # Connection context manager commits automatically
 
     def calculate_repository_statistics(self, repository_id: int) -> None:
         """
         Calculate and insert repository statistics only.
+
+        Optimized version using separate subqueries instead of complex LEFT JOINs.
 
         Args:
             repository_id: Repository ID
         """
         with self.db.connection() as conn:
             with conn.cursor() as cur:
-                # Repository statistics
+                # Repository statistics - using optimized subqueries
+                # This avoids expensive COUNT(DISTINCT) across multiple LEFT JOINs
                 cur.execute(
                     """INSERT INTO repository_statistics
                        (repository_id, total_commits, total_branches, total_tags, total_files,
@@ -662,23 +701,44 @@ class DatabaseInserter:
                         last_commit_date, active_authors_count)
                        SELECT
                            %s,
-                           COUNT(DISTINCT c.id),
-                           COUNT(DISTINCT b.id),
-                           COUNT(DISTINCT t.id),
-                           COUNT(DISTINCT f.id),
-                           COALESCE(SUM(c.churn), 0),
-                           COALESCE(SUM(c.insertions), 0),
-                           COALESCE(SUM(c.deletions), 0),
-                           MIN(c.commit_date),
-                           MAX(c.commit_date),
-                           COUNT(DISTINCT c.author_id)
-                       FROM repository r
-                       LEFT JOIN branch b ON b.repository_id = r.id
-                       LEFT JOIN commit_branch cb ON cb.branch_id = b.id
-                       LEFT JOIN commit c ON c.id = cb.commit_id
-                       LEFT JOIN tag t ON t.repository_id = r.id
-                       LEFT JOIN file f ON f.repository_id = r.id
-                       WHERE r.id = %s
+                           (SELECT COUNT(DISTINCT c.id)
+                            FROM commit c
+                            INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                            INNER JOIN branch b ON b.id = cb.branch_id
+                            WHERE b.repository_id = %s),
+                           (SELECT COUNT(*) FROM branch WHERE repository_id = %s),
+                           (SELECT COUNT(*) FROM tag WHERE repository_id = %s),
+                           (SELECT COUNT(*) FROM file WHERE repository_id = %s),
+                           COALESCE((SELECT SUM(c.churn)
+                                     FROM commit c
+                                     INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                                     INNER JOIN branch b ON b.id = cb.branch_id
+                                     WHERE b.repository_id = %s), 0),
+                           COALESCE((SELECT SUM(c.insertions)
+                                     FROM commit c
+                                     INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                                     INNER JOIN branch b ON b.id = cb.branch_id
+                                     WHERE b.repository_id = %s), 0),
+                           COALESCE((SELECT SUM(c.deletions)
+                                     FROM commit c
+                                     INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                                     INNER JOIN branch b ON b.id = cb.branch_id
+                                     WHERE b.repository_id = %s), 0),
+                           (SELECT MIN(c.commit_date)
+                            FROM commit c
+                            INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                            INNER JOIN branch b ON b.id = cb.branch_id
+                            WHERE b.repository_id = %s),
+                           (SELECT MAX(c.commit_date)
+                            FROM commit c
+                            INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                            INNER JOIN branch b ON b.id = cb.branch_id
+                            WHERE b.repository_id = %s),
+                           (SELECT COUNT(DISTINCT c.author_id)
+                            FROM commit c
+                            INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                            INNER JOIN branch b ON b.id = cb.branch_id
+                            WHERE b.repository_id = %s)
                        ON DUPLICATE KEY UPDATE
                            total_commits = VALUES(total_commits),
                            total_branches = VALUES(total_branches),
@@ -691,19 +751,22 @@ class DatabaseInserter:
                            last_commit_date = VALUES(last_commit_date),
                            active_authors_count = VALUES(active_authors_count),
                            calculated_at = CURRENT_TIMESTAMP""",
-                    (repository_id, repository_id)
+                    (repository_id, repository_id, repository_id, repository_id, repository_id,
+                     repository_id, repository_id, repository_id, repository_id, repository_id, repository_id)
                 )
 
     def calculate_branch_statistics(self, branch_id: int) -> None:
         """
         Calculate and insert statistics for a specific branch.
 
+        Optimized version using INNER JOINs and separate subquery for file count.
+
         Args:
             branch_id: Branch ID
         """
         with self.db.connection() as conn:
             with conn.cursor() as cur:
-                # Branch statistics
+                # Branch statistics - optimized with INNER JOINs and separate file count subquery
                 cur.execute(
                     """INSERT INTO branch_statistics
                        (branch_id, total_commits, total_churn, total_insertions, total_deletions,
@@ -714,14 +777,16 @@ class DatabaseInserter:
                            COALESCE(SUM(c.churn), 0),
                            COALESCE(SUM(c.insertions), 0),
                            COALESCE(SUM(c.deletions), 0),
-                           COUNT(DISTINCT fc.file_id),
+                           (SELECT COUNT(DISTINCT fc.file_id)
+                            FROM commit_branch cb2
+                            INNER JOIN commit c2 ON c2.id = cb2.commit_id
+                            INNER JOIN file_change fc ON fc.commit_id = c2.id
+                            WHERE cb2.branch_id = %s),
                            MIN(c.commit_date),
                            MAX(c.commit_date)
-                       FROM branch b
-                       LEFT JOIN commit_branch cb ON cb.branch_id = b.id
-                       LEFT JOIN commit c ON c.id = cb.commit_id
-                       LEFT JOIN file_change fc ON fc.commit_id = c.id
-                       WHERE b.id = %s
+                       FROM commit_branch cb
+                       INNER JOIN commit c ON c.id = cb.commit_id
+                       WHERE cb.branch_id = %s
                        ON DUPLICATE KEY UPDATE
                            total_commits = VALUES(total_commits),
                            total_churn = VALUES(total_churn),
@@ -731,12 +796,14 @@ class DatabaseInserter:
                            first_commit_date = VALUES(first_commit_date),
                            last_commit_date = VALUES(last_commit_date),
                            calculated_at = CURRENT_TIMESTAMP""",
-                    (branch_id, branch_id)
+                    (branch_id, branch_id, branch_id)
                 )
 
     def calculate_statistics(self, repository_id: int) -> None:
         """
         Calculate and insert repository, branch, and author statistics.
+
+        Optimized version using INNER JOINs and separate subqueries for file counts.
 
         Args:
             repository_id: Repository ID
@@ -747,26 +814,47 @@ class DatabaseInserter:
         # Calculate all branch statistics for the repository
         with self.db.connection() as conn:
             with conn.cursor() as cur:
-                # Branch statistics
+                # Branch statistics - optimized with INNER JOINs and separate file count subquery
+                # Using a derived table approach for better performance
                 cur.execute(
                     """INSERT INTO branch_statistics
                        (branch_id, total_commits, total_churn, total_insertions, total_deletions,
                         files_changed_count, first_commit_date, last_commit_date)
                        SELECT
-                           b.id,
-                           COUNT(DISTINCT c.id),
-                           COALESCE(SUM(c.churn), 0),
-                           COALESCE(SUM(c.insertions), 0),
-                           COALESCE(SUM(c.deletions), 0),
-                           COUNT(DISTINCT fc.file_id),
-                           MIN(c.commit_date),
-                           MAX(c.commit_date)
-                       FROM branch b
-                       LEFT JOIN commit_branch cb ON cb.branch_id = b.id
-                       LEFT JOIN commit c ON c.id = cb.commit_id
-                       LEFT JOIN file_change fc ON fc.commit_id = c.id
-                       WHERE b.repository_id = %s
-                       GROUP BY b.id
+                           branch_stats.branch_id,
+                           branch_stats.total_commits,
+                           branch_stats.total_churn,
+                           branch_stats.total_insertions,
+                           branch_stats.total_deletions,
+                           COALESCE(file_counts.files_changed_count, 0),
+                           branch_stats.first_commit_date,
+                           branch_stats.last_commit_date
+                       FROM (
+                           SELECT
+                               cb.branch_id,
+                               COUNT(DISTINCT c.id) as total_commits,
+                               COALESCE(SUM(c.churn), 0) as total_churn,
+                               COALESCE(SUM(c.insertions), 0) as total_insertions,
+                               COALESCE(SUM(c.deletions), 0) as total_deletions,
+                               MIN(c.commit_date) as first_commit_date,
+                               MAX(c.commit_date) as last_commit_date
+                           FROM commit_branch cb
+                           INNER JOIN commit c ON c.id = cb.commit_id
+                           INNER JOIN branch b ON b.id = cb.branch_id
+                           WHERE b.repository_id = %s
+                           GROUP BY cb.branch_id
+                       ) branch_stats
+                       LEFT JOIN (
+                           SELECT
+                               cb.branch_id,
+                               COUNT(DISTINCT fc.file_id) as files_changed_count
+                           FROM commit_branch cb
+                           INNER JOIN commit c ON c.id = cb.commit_id
+                           INNER JOIN file_change fc ON fc.commit_id = c.id
+                           INNER JOIN branch b ON b.id = cb.branch_id
+                           WHERE b.repository_id = %s
+                           GROUP BY cb.branch_id
+                       ) file_counts ON file_counts.branch_id = branch_stats.branch_id
                        ON DUPLICATE KEY UPDATE
                            total_commits = VALUES(total_commits),
                            total_churn = VALUES(total_churn),
@@ -776,10 +864,10 @@ class DatabaseInserter:
                            first_commit_date = VALUES(first_commit_date),
                            last_commit_date = VALUES(last_commit_date),
                            calculated_at = CURRENT_TIMESTAMP""",
-                    (repository_id,)
+                    (repository_id, repository_id)
                 )
 
-                # Author statistics per repository
+                # Author statistics per repository - already optimized with INNER JOINs
                 cur.execute(
                     """INSERT INTO author_repository_statistics
                        (author_id, repository_id, total_commits, total_churn, total_insertions,
@@ -794,8 +882,8 @@ class DatabaseInserter:
                            MIN(c.commit_date),
                            MAX(c.commit_date)
                        FROM commit c
-                       JOIN commit_branch cb ON cb.commit_id = c.id
-                       JOIN branch b ON b.id = cb.branch_id
+                       INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                       INNER JOIN branch b ON b.id = cb.branch_id
                        WHERE b.repository_id = %s
                        GROUP BY c.author_id
                        ON DUPLICATE KEY UPDATE

@@ -76,6 +76,18 @@ def main():
         help="Verbose output"
     )
 
+    parser.add_argument(
+        "--skip-merges",
+        action="store_true",
+        help="Skip processing merge information (faster for repositories with many merges)"
+    )
+
+    parser.add_argument(
+        "--update-merges",
+        action="store_true",
+        help="Only process merge information (useful for incremental updates)"
+    )
+
     args = parser.parse_args()
 
     # Handle statistics-only operations
@@ -224,116 +236,154 @@ def main():
         if args.verbose:
             print(f"Could not determine last commit date: {e}")
 
-    # Collect commits (incremental if repository exists)
-    if args.verbose:
-        if last_commit_date:
-            print(f"Collecting new commits since {last_commit_date}...")
-        else:
-            print("Collecting all commits...")
-    commits_start_time = time.time()
-    try:
-        commits = collector.get_all_commits(since_date=last_commit_date)
+    # Handle --update-merges mode: only process merges, skip everything else
+    if args.update_merges:
         if args.verbose:
-            print(f"Found {len(commits)} commits")
-    except Exception as e:
-        print(f"Error collecting commits: {e}")
-        return 1
+            print("Update merges mode: collecting commits and branches for merge processing...")
 
-    # Insert commits
-    if args.verbose:
-        print("Inserting commits...")
-    try:
-        inserter.insert_commits(repo_id, commits)
+        # Collect commits (need all commits to find merge commits)
+        commits_start_time = time.time()
+        try:
+            commits = collector.get_all_commits()
+            if args.verbose:
+                print(f"Found {len(commits)} commits")
+        except Exception as e:
+            print(f"Error collecting commits: {e}")
+            return 1
+
+        # Get branch IDs from database
+        try:
+            branch_results = db.execute(
+                "SELECT id, name FROM branch WHERE repository_id = %s",
+                (repo_id,)
+            )
+            branch_ids = {name: bid for bid, name in branch_results}
+            if args.verbose:
+                print(f"Found {len(branch_ids)} branches in database")
+        except Exception as e:
+            print(f"Error fetching branches: {e}")
+            return 1
+
         if args.verbose:
-            print(f"Inserted {len(commits)} commits")
-    except Exception as e:
-        print(f"Error inserting commits: {e}")
-        return 1
-
-    if args.verbose:
-        commits_elapsed = time.time() - commits_start_time
-        minutes = int(commits_elapsed // 60)
-        seconds = int(commits_elapsed % 60)
-        print(f"Commits processing completed in {minutes}m {seconds}s")
-
-    # Collect branches
-    if args.verbose:
-        print("Collecting branches...")
-    branches_start_time = time.time()
-    try:
-        branches = collector.get_all_branches()
+            commits_elapsed = time.time() - commits_start_time
+            minutes = int(commits_elapsed // 60)
+            seconds = int(commits_elapsed % 60)
+            print(f"Data collection completed in {minutes}m {seconds}s")
+    else:
+        # Normal mode: collect and insert everything
+        # Collect commits (incremental if repository exists)
         if args.verbose:
-            print(f"Found {len(branches)} branches")
-    except Exception as e:
-        print(f"Error collecting branches: {e}")
-        return 1
+            if last_commit_date:
+                print(f"Collecting new commits since {last_commit_date}...")
+            else:
+                print("Collecting all commits...")
+        commits_start_time = time.time()
+        try:
+            commits = collector.get_all_commits(since_date=last_commit_date)
+            if args.verbose:
+                print(f"Found {len(commits)} commits")
+        except Exception as e:
+            print(f"Error collecting commits: {e}")
+            return 1
 
-    # Insert branches (mark deleted if incremental mode)
-    if args.verbose:
-        print("Inserting branches...")
-    try:
-        mark_deleted = last_commit_date is not None  # Only mark deleted in incremental mode
-        branch_ids = inserter.insert_branches(repo_id, branches, commits, mark_deleted=mark_deleted)
+        # Insert commits
         if args.verbose:
-            print(f"Processed {len(branch_ids)} branches")
-            if mark_deleted:
-                print("(Deleted branches will be marked if any)")
-    except Exception as e:
-        print(f"Error inserting branches: {e}")
-        return 1
+            print("Inserting commits...")
+        try:
+            inserter.insert_commits(repo_id, commits)
+            if args.verbose:
+                print(f"Inserted {len(commits)} commits")
+        except Exception as e:
+            print(f"Error inserting commits: {e}")
+            return 1
 
-    if args.verbose:
-        branches_elapsed = time.time() - branches_start_time
-        minutes = int(branches_elapsed // 60)
-        seconds = int(branches_elapsed % 60)
-        print(f"Branches processing completed in {minutes}m {seconds}s")
-
-    # Collect tags
-    if args.verbose:
-        print("Collecting tags...")
-    tags_start_time = time.time()
-    try:
-        tags = collector.get_all_tags()
         if args.verbose:
-            print(f"Found {len(tags)} tags")
-    except Exception as e:
-        print(f"Error collecting tags: {e}")
-        return 1
+            commits_elapsed = time.time() - commits_start_time
+            minutes = int(commits_elapsed // 60)
+            seconds = int(commits_elapsed % 60)
+            print(f"Commits processing completed in {minutes}m {seconds}s")
 
-    # Insert tags
-    if args.verbose:
-        print("Inserting tags...")
-    try:
-        inserter.insert_tags(repo_id, tags, branch_ids)
+        # Collect branches
         if args.verbose:
-            print(f"Inserted {len(tags)} tags")
-    except Exception as e:
-        print(f"Error inserting tags: {e}")
-        return 1
+            print("Collecting branches...")
+        branches_start_time = time.time()
+        try:
+            branches = collector.get_all_branches()
+            if args.verbose:
+                print(f"Found {len(branches)} branches")
+        except Exception as e:
+            print(f"Error collecting branches: {e}")
+            return 1
 
-    if args.verbose:
-        tags_elapsed = time.time() - tags_start_time
-        minutes = int(tags_elapsed // 60)
-        seconds = int(tags_elapsed % 60)
-        print(f"Tags processing completed in {minutes}m {seconds}s")
-
-    # Insert merge information
-    if args.verbose:
-        print("Inserting merge information...")
-    merges_start_time = time.time()
-    try:
-        inserter.insert_merge_info(repo_id, commits, branch_ids)
+        # Insert branches (mark deleted if incremental mode)
         if args.verbose:
-            print("Merge information inserted")
-    except Exception as e:
-        print(f"Error inserting merge information: {e}")
-        return 1
+            print("Inserting branches...")
+        try:
+            mark_deleted = last_commit_date is not None  # Only mark deleted in incremental mode
+            branch_ids = inserter.insert_branches(repo_id, branches, commits, mark_deleted=mark_deleted)
+            if args.verbose:
+                print(f"Processed {len(branch_ids)} branches")
+                if mark_deleted:
+                    print("(Deleted branches will be marked if any)")
+        except Exception as e:
+            print(f"Error inserting branches: {e}")
+            return 1
 
-    if args.verbose:
-        merges_elapsed = time.time() - merges_start_time
-        minutes = int(merges_elapsed // 60)
-        seconds = int(merges_elapsed % 60)
-        print(f"Merges processing completed in {minutes}m {seconds}s")
+        if args.verbose:
+            branches_elapsed = time.time() - branches_start_time
+            minutes = int(branches_elapsed // 60)
+            seconds = int(branches_elapsed % 60)
+            print(f"Branches processing completed in {minutes}m {seconds}s")
+
+        # Collect tags
+        if args.verbose:
+            print("Collecting tags...")
+        tags_start_time = time.time()
+        try:
+            tags = collector.get_all_tags()
+            if args.verbose:
+                print(f"Found {len(tags)} tags")
+        except Exception as e:
+            print(f"Error collecting tags: {e}")
+            return 1
+
+        # Insert tags
+        if args.verbose:
+            print("Inserting tags...")
+        try:
+            inserter.insert_tags(repo_id, tags, branch_ids)
+            if args.verbose:
+                print(f"Inserted {len(tags)} tags")
+        except Exception as e:
+            print(f"Error inserting tags: {e}")
+            return 1
+
+        if args.verbose:
+            tags_elapsed = time.time() - tags_start_time
+            minutes = int(tags_elapsed // 60)
+            seconds = int(tags_elapsed % 60)
+            print(f"Tags processing completed in {minutes}m {seconds}s")
+
+    # Insert merge information (skip if --skip-merges is set)
+    if not args.skip_merges:
+        if args.verbose:
+            print("Inserting merge information...")
+        merges_start_time = time.time()
+        try:
+            inserter.insert_merge_info(repo_id, commits, branch_ids)
+            if args.verbose:
+                print("Merge information inserted")
+        except Exception as e:
+            print(f"Error inserting merge information: {e}")
+            return 1
+
+        if args.verbose:
+            merges_elapsed = time.time() - merges_start_time
+            minutes = int(merges_elapsed // 60)
+            seconds = int(merges_elapsed % 60)
+            print(f"Merges processing completed in {minutes}m {seconds}s")
+    elif args.verbose:
+        print("Skipping merge information (--skip-merges)")
 
     # Calculate statistics (only if there were new commits or in full mode)
     if not args.skip_statistics:
