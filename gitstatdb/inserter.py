@@ -29,27 +29,23 @@ class DatabaseInserter:
         """
         Insert repository and return its ID.
 
+        Note: creation_date and creation_author_id are NOT set here.
+        They will be set during statistics calculation from the first commit.
+
         Args:
             repo_info: Repository information dictionary
 
         Returns:
             Repository ID
         """
-        creation_author_id = None
-        if repo_info.get("creation_author"):
-            author = repo_info["creation_author"]
-            creation_author_id = self._get_or_create_author(author.name, author.email)
-
-        # Pass creation_date and creation_author_id directly to get_or_create_repository
-        # This ensures creation_date is set to the first commit date, not the current timestamp
+        # Don't set creation_date or creation_author_id here
+        # They will be calculated from the first commit during statistics calculation
         repo_id = self.db.get_or_create_repository(
             name=repo_info["name"],
             commercial_name=repo_info.get("commercial_name"),
             description=repo_info.get("description"),
             remote_origin=repo_info.get("remote_origin"),
-            default_branch=repo_info.get("default_branch"),
-            creation_date=repo_info.get("creation_date"),
-            creation_author_id=creation_author_id
+            default_branch=repo_info.get("default_branch")
         )
 
         return repo_id
@@ -681,12 +677,35 @@ class DatabaseInserter:
         Calculate and insert repository statistics only.
 
         Optimized version using separate subqueries instead of complex LEFT JOINs.
+        Also updates repository creation_date and creation_author_id from the first commit.
 
         Args:
             repository_id: Repository ID
         """
         with self.db.connection() as conn:
             with conn.cursor() as cur:
+                # Update repository creation_date and creation_author_id from the first commit
+                # This ensures they are always correct based on actual commit data
+                # Get both values from the same commit (the one with the earliest commit_date)
+                cur.execute(
+                    """UPDATE repository r
+                       INNER JOIN (
+                           SELECT
+                               b.repository_id,
+                               c.commit_date as first_commit_date,
+                               c.author_id as first_author_id
+                           FROM commit c
+                           INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                           INNER JOIN branch b ON b.id = cb.branch_id
+                           WHERE b.repository_id = %s
+                           ORDER BY c.commit_date ASC, c.id ASC
+                           LIMIT 1
+                       ) first_commit ON first_commit.repository_id = r.id
+                       SET r.creation_date = first_commit.first_commit_date,
+                           r.creation_author_id = first_commit.first_author_id
+                       WHERE r.id = %s""",
+                    (repository_id, repository_id)
+                )
                 # Repository statistics - using optimized subqueries
                 # This avoids expensive COUNT(DISTINCT) across multiple LEFT JOINs
                 cur.execute(

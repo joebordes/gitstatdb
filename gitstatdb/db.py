@@ -142,12 +142,13 @@ class Database:
         commercial_name: Optional[str] = None,
         description: Optional[str] = None,
         remote_origin: Optional[str] = None,
-        default_branch: Optional[str] = None,
-        creation_date: Optional[dt] = None,
-        creation_author_id: Optional[int] = None
+        default_branch: Optional[str] = None
     ) -> int:
         """
         Get or create a repository and return its ID.
+
+        Note: creation_date and creation_author_id are NOT set here.
+        They are set during statistics calculation from the first commit.
 
         Args:
             name: Repository name
@@ -155,8 +156,6 @@ class Database:
             description: Description
             remote_origin: Remote origin URL
             default_branch: Default branch name
-            creation_date: Repository creation date (first commit date)
-            creation_author_id: ID of the author who created the repository
 
         Returns:
             Repository ID
@@ -184,12 +183,8 @@ class Database:
             if default_branch is not None:
                 update_fields.append("default_branch = %s")
                 update_values.append(default_branch)
-            if creation_date is not None:
-                update_fields.append("creation_date = %s")
-                update_values.append(creation_date)
-            if creation_author_id is not None:
-                update_fields.append("creation_author_id = %s")
-                update_values.append(creation_author_id)
+            # Note: creation_date and creation_author_id are NOT updated here
+            # They are set during statistics calculation from the first commit
 
             if update_fields:
                 update_values.append(repo_id)
@@ -225,14 +220,8 @@ class Database:
                     fields.append("default_branch")
                     values.append(default_branch)
                     placeholders.append("%s")
-                if creation_date is not None:
-                    fields.append("creation_date")
-                    values.append(creation_date)
-                    placeholders.append("%s")
-                if creation_author_id is not None:
-                    fields.append("creation_author_id")
-                    values.append(creation_author_id)
-                    placeholders.append("%s")
+                # Note: creation_date and creation_author_id are NOT set here
+                # They are set during statistics calculation from the first commit
 
                 cur.execute(
                     f"""INSERT INTO repository ({', '.join(fields)})
