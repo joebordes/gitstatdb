@@ -40,22 +40,17 @@ class DatabaseInserter:
             author = repo_info["creation_author"]
             creation_author_id = self._get_or_create_author(author.name, author.email)
 
+        # Pass creation_date and creation_author_id directly to get_or_create_repository
+        # This ensures creation_date is set to the first commit date, not the current timestamp
         repo_id = self.db.get_or_create_repository(
             name=repo_info["name"],
             commercial_name=repo_info.get("commercial_name"),
             description=repo_info.get("description"),
             remote_origin=repo_info.get("remote_origin"),
-            default_branch=repo_info.get("default_branch")
+            default_branch=repo_info.get("default_branch"),
+            creation_date=repo_info.get("creation_date"),
+            creation_author_id=creation_author_id
         )
-
-        # Update creation date and author if not set
-        if repo_info.get("creation_date") and creation_author_id:
-            self.db.execute(
-                """UPDATE repository
-                   SET creation_date = %s, creation_author_id = %s
-                   WHERE id = %s AND creation_date IS NULL""",
-                (repo_info["creation_date"], creation_author_id, repo_id)
-            )
 
         return repo_id
 

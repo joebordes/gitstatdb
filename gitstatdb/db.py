@@ -142,7 +142,9 @@ class Database:
         commercial_name: Optional[str] = None,
         description: Optional[str] = None,
         remote_origin: Optional[str] = None,
-        default_branch: Optional[str] = None
+        default_branch: Optional[str] = None,
+        creation_date: Optional[dt] = None,
+        creation_author_id: Optional[int] = None
     ) -> int:
         """
         Get or create a repository and return its ID.
@@ -153,6 +155,8 @@ class Database:
             description: Description
             remote_origin: Remote origin URL
             default_branch: Default branch name
+            creation_date: Repository creation date (first commit date)
+            creation_author_id: ID of the author who created the repository
 
         Returns:
             Repository ID
@@ -166,26 +170,74 @@ class Database:
         if result:
             repo_id = result[0]
             # Update fields if provided
-            if commercial_name or description or remote_origin or default_branch:
+            update_fields = []
+            update_values = []
+            if commercial_name is not None:
+                update_fields.append("commercial_name = %s")
+                update_values.append(commercial_name)
+            if description is not None:
+                update_fields.append("description = %s")
+                update_values.append(description)
+            if remote_origin is not None:
+                update_fields.append("remote_origin = %s")
+                update_values.append(remote_origin)
+            if default_branch is not None:
+                update_fields.append("default_branch = %s")
+                update_values.append(default_branch)
+            if creation_date is not None:
+                update_fields.append("creation_date = %s")
+                update_values.append(creation_date)
+            if creation_author_id is not None:
+                update_fields.append("creation_author_id = %s")
+                update_values.append(creation_author_id)
+
+            if update_fields:
+                update_values.append(repo_id)
                 self.execute(
-                    """UPDATE repository
-                       SET commercial_name = COALESCE(%s, commercial_name),
-                           description = COALESCE(%s, description),
-                           remote_origin = COALESCE(%s, remote_origin),
-                           default_branch = COALESCE(%s, default_branch),
-                           updated_at = CURRENT_TIMESTAMP
+                    f"""UPDATE repository
+                       SET {', '.join(update_fields)}, updated_at = CURRENT_TIMESTAMP
                        WHERE id = %s""",
-                    (commercial_name, description, remote_origin, default_branch, repo_id)
+                    tuple(update_values)
                 )
             return repo_id
 
         # Create new repository
         with self.connection() as conn:
             with conn.cursor() as cur:
+                # Build INSERT query with optional fields
+                fields = ["name"]
+                values = [name]
+                placeholders = ["%s"]
+
+                if commercial_name is not None:
+                    fields.append("commercial_name")
+                    values.append(commercial_name)
+                    placeholders.append("%s")
+                if description is not None:
+                    fields.append("description")
+                    values.append(description)
+                    placeholders.append("%s")
+                if remote_origin is not None:
+                    fields.append("remote_origin")
+                    values.append(remote_origin)
+                    placeholders.append("%s")
+                if default_branch is not None:
+                    fields.append("default_branch")
+                    values.append(default_branch)
+                    placeholders.append("%s")
+                if creation_date is not None:
+                    fields.append("creation_date")
+                    values.append(creation_date)
+                    placeholders.append("%s")
+                if creation_author_id is not None:
+                    fields.append("creation_author_id")
+                    values.append(creation_author_id)
+                    placeholders.append("%s")
+
                 cur.execute(
-                    """INSERT INTO repository (name, commercial_name, description, remote_origin, default_branch)
-                       VALUES (%s, %s, %s, %s, %s)""",
-                    (name, commercial_name, description, remote_origin, default_branch)
+                    f"""INSERT INTO repository ({', '.join(fields)})
+                       VALUES ({', '.join(placeholders)})""",
+                    tuple(values)
                 )
                 return cur.lastrowid
 
