@@ -419,6 +419,46 @@ class GitCollector:
 
         return branches
 
+    def get_deleted_branches_from_git(self) -> List[str]:
+        """
+        Get list of deleted branch names using 'git branch -vv' and filtering for ": gone]".
+
+        This command shows local branches whose remote tracking branches have been deleted.
+        After 'git fetch --prune', branches that track deleted remote branches will show as ": gone]".
+        Equivalent to: git branch -vv | grep ": gone]"
+
+        Returns:
+            List of deleted branch names
+        """
+        deleted_branches = []
+
+        try:
+            # Run git branch -vv to get verbose branch info with tracking info
+            # This shows branches with their remote tracking information
+            output = self._run_git(["branch", "-vv"], quiet=True)
+
+            for line in output.split("\n"):
+                if not line.strip():
+                    continue
+
+                # Check if this line contains ": gone]" which indicates the remote branch is gone
+                if ": gone]" in line:
+                    # Extract branch name from the line
+                    # Format: "* branch-name  <hash> [origin/branch-name: gone]"
+                    # or: "  branch-name  <hash> [origin/branch-name: gone]"
+                    # The branch name is the first token (after removing '*' if present)
+                    parts = line.strip().split()
+                    if parts:
+                        # Remove the '*' if present (indicates current branch)
+                        branch_name = parts[0].lstrip('*').strip()
+                        if branch_name and branch_name not in deleted_branches:
+                            deleted_branches.append(branch_name)
+        except RuntimeError:
+            # If command fails, return empty list
+            pass
+
+        return deleted_branches
+
     def get_all_tags(self) -> List[Tag]:
         """
         Get all tags.

@@ -316,7 +316,7 @@ class DatabaseInserter:
                             )
                 # Connection context manager commits automatically
 
-    def insert_branches(self, repository_id: int, branches: List[Branch], commits: List[Commit], mark_deleted: bool = True) -> Dict[str, int]:
+    def insert_branches(self, repository_id: int, branches: List[Branch], commits: List[Commit], mark_deleted: bool = True, collector = None) -> Dict[str, int]:
         """
         Insert branches and link them to commits.
 
@@ -473,15 +473,13 @@ class DatabaseInserter:
                         for branch_name in deleted_branch_names:
                             branch_id = existing_branches[branch_name]
 
-                            # Try to get the last commit date for this branch
-                            # This is the best estimate of when the branch was deleted
-                            # (branch was likely deleted after its last commit)
-                            deletion_date = self.db.get_branch_last_commit_date(branch_id)
+                            # Try to get the merge commit date for this branch first
+                            # (if the branch was merged, use the merge commit date)
+                            deletion_date = self.db.get_branch_merge_commit_date(branch_id)
 
-                            # If no commits found, use the branch's last update time
-                            # (when we last saw this branch)
+                            # If no merge commit found, use the last commit date in the branch
                             if not deletion_date:
-                                deletion_date = self.db.get_branch_last_update(branch_id)
+                                deletion_date = self.db.get_branch_last_commit_date(branch_id)
 
                             # If still no date, use current timestamp as fallback
                             if deletion_date:
@@ -501,6 +499,57 @@ class DatabaseInserter:
                         deleted_count = cur.rowcount
                         if deleted_count > 0:
                             print(f"Marked {deleted_count} branch(es) as deleted: {', '.join(sorted(deleted_branch_names))}")
+
+            # After inserting branches and after --prune has been executed,
+            # check git for branches marked as ": gone]" and update them
+            if collector:
+                try:
+                    git_deleted_branches = collector.get_deleted_branches_from_git()
+
+                    if git_deleted_branches:
+                        # Get all branches from database for this repository (including already deleted ones)
+                        all_db_branches = self.db.get_existing_branches(repository_id)
+                        with self.db.connection() as conn:
+                            with conn.cursor() as cur:
+                                git_deleted_count = 0
+                                for branch_name in git_deleted_branches:
+                                    if branch_name in all_db_branches:
+                                        branch_id = all_db_branches[branch_name]
+                                        # Try to get the merge commit date for this branch first
+                                        # (if the branch was merged, use the merge commit date)
+                                        deletion_date = self.db.get_branch_merge_commit_date(branch_id)
+
+                                        # If no merge commit found, use the last commit date in the branch
+                                        if not deletion_date:
+                                            deletion_date = self.db.get_branch_last_commit_date(branch_id)
+
+                                        # Only mark as deleted if not already marked
+                                        if deletion_date:
+                                            cur.execute(
+                                                """UPDATE branch
+                                                   SET deleted = TRUE,
+                                                       deletion_date = COALESCE(deletion_date, %s),
+                                                       updated_at = CURRENT_TIMESTAMP
+                                                   WHERE id = %s""",
+                                                (deletion_date, branch_id)
+                                            )
+                                        else:
+                                            cur.execute(
+                                                """UPDATE branch
+                                                   SET deleted = TRUE,
+                                                       deletion_date = COALESCE(deletion_date, CURRENT_TIMESTAMP),
+                                                       updated_at = CURRENT_TIMESTAMP
+                                                   WHERE id = %s""",
+                                                (branch_id,)
+                                            )
+                                        git_deleted_count += cur.rowcount
+
+                                if git_deleted_count > 0:
+                                    print(f"Marked {git_deleted_count} branch(es) as deleted from git (gone): {', '.join(sorted(git_deleted_branches))}")
+                except Exception:
+                    # If getting deleted branches from git fails, continue silently
+                    # (this is a supplementary check, not critical)
+                    pass
 
         return branch_ids
 

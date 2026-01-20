@@ -291,6 +291,29 @@ class Database:
             return result[0]
         return None
 
+    def get_branch_merge_commit_date(self, branch_id: int) -> Optional[dt]:
+        """
+        Get the date of the merge commit for a branch (if it was merged).
+
+        This finds the most recent merge commit where this branch was the source branch.
+
+        Args:
+            branch_id: Branch ID
+
+        Returns:
+            Merge commit date as datetime, or None if no merge commit exists
+        """
+        result = self.execute_one(
+            """SELECT MAX(m.merge_date)
+               FROM merge m
+               WHERE m.source_branch_id = %s""",
+            (branch_id,)
+        )
+
+        if result and result[0]:
+            return result[0]
+        return None
+
     def get_branch_last_update(self, branch_id: int) -> Optional[dt]:
         """
         Get the last update timestamp for a branch.

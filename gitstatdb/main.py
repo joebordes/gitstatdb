@@ -320,7 +320,7 @@ def main():
             print("Inserting branches...")
         try:
             mark_deleted = last_commit_date is not None  # Only mark deleted in incremental mode
-            branch_ids = inserter.insert_branches(repo_id, branches, commits, mark_deleted=mark_deleted)
+            branch_ids = inserter.insert_branches(repo_id, branches, commits, mark_deleted=mark_deleted, collector=collector)
             if args.verbose:
                 print(f"Processed {len(branch_ids)} branches")
                 if mark_deleted:
