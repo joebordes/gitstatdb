@@ -419,6 +419,25 @@ class GitCollector:
 
         return branches
 
+    def get_total_files_count(self) -> int:
+        """
+        Get the total number of files in the repository at HEAD.
+
+        Uses: git ls-tree -r HEAD --name-only | wc -l
+
+        Returns:
+            Total number of files (0 if error occurs)
+        """
+        try:
+            # Get list of all files in HEAD
+            files_output = self._run_git(["ls-tree", "-r", "HEAD", "--name-only"], quiet=True)
+            # Count non-empty lines
+            file_count = len([line for line in files_output.split("\n") if line.strip()])
+            return file_count
+        except Exception:
+            # Return 0 if git command fails (e.g., empty repo, no HEAD)
+            return 0
+
     def get_deleted_branches_from_git(self) -> List[str]:
         """
         Get list of deleted branch names using 'git branch -vv' and filtering for ": gone]".

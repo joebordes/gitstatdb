@@ -721,7 +721,7 @@ class DatabaseInserter:
                     )
                 # Connection context manager commits automatically
 
-    def calculate_repository_statistics(self, repository_id: int) -> None:
+    def calculate_repository_statistics(self, repository_id: int, repo_path: Optional[str] = None) -> None:
         """
         Calculate and insert repository statistics only.
 
@@ -730,6 +730,8 @@ class DatabaseInserter:
 
         Args:
             repository_id: Repository ID
+            repo_path: Optional path to git repository. If provided, total_files will be
+                      calculated using git ls-tree instead of SQL query.
         """
         with self.db.connection() as conn:
             with conn.cursor() as cur:
@@ -755,68 +757,157 @@ class DatabaseInserter:
                        WHERE r.id = %s""",
                     (repository_id, repository_id)
                 )
+                # Get total_files count from git if repo_path is provided, otherwise use SQL
+                total_files = None
+                if repo_path:
+                    try:
+                        from .git_collector import GitCollector
+                        collector = GitCollector(repo_path)
+                        total_files = collector.get_total_files_count()
+                    except Exception:
+                        # If git command fails, fall back to SQL query
+                        total_files = None
+
                 # Repository statistics - using optimized subqueries
                 # This avoids expensive COUNT(DISTINCT) across multiple LEFT JOINs
-                cur.execute(
-                    """INSERT INTO repository_statistics
-                       (repository_id, total_commits, total_branches, total_tags, total_files,
-                        total_churn, total_insertions, total_deletions, first_commit_date,
-                        last_commit_date, active_authors_count)
-                       SELECT
-                           %s,
-                           (SELECT COUNT(DISTINCT c.id)
-                            FROM commit c
-                            INNER JOIN commit_branch cb ON cb.commit_id = c.id
-                            INNER JOIN branch b ON b.id = cb.branch_id
-                            WHERE b.repository_id = %s),
-                           (SELECT COUNT(*) FROM branch WHERE repository_id = %s),
-                           (SELECT COUNT(*) FROM tag WHERE repository_id = %s),
-                           (SELECT COUNT(*) FROM file WHERE repository_id = %s),
-                           COALESCE((SELECT SUM(c.churn)
-                                     FROM commit c
-                                     INNER JOIN commit_branch cb ON cb.commit_id = c.id
-                                     INNER JOIN branch b ON b.id = cb.branch_id
-                                     WHERE b.repository_id = %s), 0),
-                           COALESCE((SELECT SUM(c.insertions)
-                                     FROM commit c
-                                     INNER JOIN commit_branch cb ON cb.commit_id = c.id
-                                     INNER JOIN branch b ON b.id = cb.branch_id
-                                     WHERE b.repository_id = %s), 0),
-                           COALESCE((SELECT SUM(c.deletions)
-                                     FROM commit c
-                                     INNER JOIN commit_branch cb ON cb.commit_id = c.id
-                                     INNER JOIN branch b ON b.id = cb.branch_id
-                                     WHERE b.repository_id = %s), 0),
-                           (SELECT MIN(c.commit_date)
-                            FROM commit c
-                            INNER JOIN commit_branch cb ON cb.commit_id = c.id
-                            INNER JOIN branch b ON b.id = cb.branch_id
-                            WHERE b.repository_id = %s),
-                           (SELECT MAX(c.commit_date)
-                            FROM commit c
-                            INNER JOIN commit_branch cb ON cb.commit_id = c.id
-                            INNER JOIN branch b ON b.id = cb.branch_id
-                            WHERE b.repository_id = %s),
-                           (SELECT COUNT(DISTINCT c.author_id)
-                            FROM commit c
-                            INNER JOIN commit_branch cb ON cb.commit_id = c.id
-                            INNER JOIN branch b ON b.id = cb.branch_id
-                            WHERE b.repository_id = %s)
-                       ON DUPLICATE KEY UPDATE
-                           total_commits = VALUES(total_commits),
-                           total_branches = VALUES(total_branches),
-                           total_tags = VALUES(total_tags),
-                           total_files = VALUES(total_files),
-                           total_churn = VALUES(total_churn),
-                           total_insertions = VALUES(total_insertions),
-                           total_deletions = VALUES(total_deletions),
-                           first_commit_date = VALUES(first_commit_date),
-                           last_commit_date = VALUES(last_commit_date),
-                           active_authors_count = VALUES(active_authors_count),
-                           calculated_at = CURRENT_TIMESTAMP""",
-                    (repository_id, repository_id, repository_id, repository_id, repository_id,
-                     repository_id, repository_id, repository_id, repository_id, repository_id, repository_id)
-                )
+                # total_files is calculated from git if repo_path is provided, otherwise from SQL
+                if total_files is not None:
+                    # Use git-calculated value
+                    cur.execute(
+                        """INSERT INTO repository_statistics
+                           (repository_id, total_commits, total_branches, total_tags, total_files,
+                            total_churn, total_insertions, total_deletions, first_commit_date,
+                            last_commit_date, active_authors_count)
+                           SELECT
+                               %s,
+                               (SELECT COUNT(DISTINCT c.id)
+                                FROM commit c
+                                INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                                INNER JOIN branch b ON b.id = cb.branch_id
+                                WHERE b.repository_id = %s),
+                               (SELECT COUNT(*) FROM branch WHERE repository_id = %s),
+                               (SELECT COUNT(*) FROM tag WHERE repository_id = %s),
+                               %s,
+                               COALESCE((SELECT SUM(c.churn)
+                                         FROM commit c
+                                         INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                                         INNER JOIN branch b ON b.id = cb.branch_id
+                                         WHERE b.repository_id = %s), 0),
+                               COALESCE((SELECT SUM(c.insertions)
+                                         FROM commit c
+                                         INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                                         INNER JOIN branch b ON b.id = cb.branch_id
+                                         WHERE b.repository_id = %s), 0),
+                               COALESCE((SELECT SUM(c.deletions)
+                                         FROM commit c
+                                         INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                                         INNER JOIN branch b ON b.id = cb.branch_id
+                                         WHERE b.repository_id = %s), 0),
+                               (SELECT MIN(c.commit_date)
+                                FROM commit c
+                                INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                                INNER JOIN branch b ON b.id = cb.branch_id
+                                WHERE b.repository_id = %s),
+                               (SELECT MAX(c.commit_date)
+                                FROM commit c
+                                INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                                INNER JOIN branch b ON b.id = cb.branch_id
+                                WHERE b.repository_id = %s),
+                               (SELECT COUNT(DISTINCT c.author_id)
+                                FROM commit c
+                                INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                                INNER JOIN branch b ON b.id = cb.branch_id
+                                WHERE b.repository_id = %s)
+                           ON DUPLICATE KEY UPDATE
+                               total_commits = VALUES(total_commits),
+                               total_branches = VALUES(total_branches),
+                               total_tags = VALUES(total_tags),
+                               total_files = VALUES(total_files),
+                               total_churn = VALUES(total_churn),
+                               total_insertions = VALUES(total_insertions),
+                               total_deletions = VALUES(total_deletions),
+                               first_commit_date = VALUES(first_commit_date),
+                               last_commit_date = VALUES(last_commit_date),
+                               active_authors_count = VALUES(active_authors_count),
+                               calculated_at = CURRENT_TIMESTAMP""",
+                        (repository_id, repository_id, repository_id, repository_id, total_files,
+                         repository_id, repository_id, repository_id, repository_id, repository_id, repository_id)
+                    )
+                else:
+                    # Use SQL query (fallback when repo_path not provided or git command fails)
+                    cur.execute(
+                        """INSERT INTO repository_statistics
+                           (repository_id, total_commits, total_branches, total_tags, total_files,
+                            total_churn, total_insertions, total_deletions, first_commit_date,
+                            last_commit_date, active_authors_count)
+                           SELECT
+                               %s,
+                               (SELECT COUNT(DISTINCT c.id)
+                                FROM commit c
+                                INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                                INNER JOIN branch b ON b.id = cb.branch_id
+                                WHERE b.repository_id = %s),
+                               (SELECT COUNT(*) FROM branch WHERE repository_id = %s),
+                               (SELECT COUNT(*) FROM tag WHERE repository_id = %s),
+                               (SELECT count(DISTINCT fc.file_id)
+                                  FROM file_change fc
+                                  INNER JOIN commit c ON c.id = fc.commit_id
+                                  INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                                  INNER JOIN branch b ON b.id = cb.branch_id
+                                  WHERE b.is_default = TRUE AND fc.change_type = 'added' and not exists (
+                                    SELECT 1
+                                     FROM file_change fc2
+                                     INNER JOIN commit c2 ON c2.id = fc2.commit_id
+                                     INNER JOIN commit_branch cb2 ON cb2.commit_id = c2.id
+                                     INNER JOIN branch b2 ON b2.id = cb2.branch_id
+                                     WHERE b2.is_default = TRUE AND fc2.file_id = fc.file_id
+                                       AND fc2.change_type = 'deleted')
+                               ),
+                               COALESCE((SELECT SUM(c.churn)
+                                         FROM commit c
+                                         INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                                         INNER JOIN branch b ON b.id = cb.branch_id
+                                         WHERE b.repository_id = %s), 0),
+                               COALESCE((SELECT SUM(c.insertions)
+                                         FROM commit c
+                                         INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                                         INNER JOIN branch b ON b.id = cb.branch_id
+                                         WHERE b.repository_id = %s), 0),
+                               COALESCE((SELECT SUM(c.deletions)
+                                         FROM commit c
+                                         INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                                         INNER JOIN branch b ON b.id = cb.branch_id
+                                         WHERE b.repository_id = %s), 0),
+                               (SELECT MIN(c.commit_date)
+                                FROM commit c
+                                INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                                INNER JOIN branch b ON b.id = cb.branch_id
+                                WHERE b.repository_id = %s),
+                               (SELECT MAX(c.commit_date)
+                                FROM commit c
+                                INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                                INNER JOIN branch b ON b.id = cb.branch_id
+                                WHERE b.repository_id = %s),
+                               (SELECT COUNT(DISTINCT c.author_id)
+                                FROM commit c
+                                INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                                INNER JOIN branch b ON b.id = cb.branch_id
+                                WHERE b.repository_id = %s)
+                           ON DUPLICATE KEY UPDATE
+                               total_commits = VALUES(total_commits),
+                               total_branches = VALUES(total_branches),
+                               total_tags = VALUES(total_tags),
+                               total_files = VALUES(total_files),
+                               total_churn = VALUES(total_churn),
+                               total_insertions = VALUES(total_insertions),
+                               total_deletions = VALUES(total_deletions),
+                               first_commit_date = VALUES(first_commit_date),
+                               last_commit_date = VALUES(last_commit_date),
+                               active_authors_count = VALUES(active_authors_count),
+                               calculated_at = CURRENT_TIMESTAMP""",
+                        (repository_id, repository_id, repository_id, repository_id, repository_id,
+                         repository_id, repository_id, repository_id, repository_id, repository_id, repository_id)
+                    )
 
     def calculate_branch_statistics(self, branch_id: int) -> None:
         """
@@ -862,7 +953,7 @@ class DatabaseInserter:
                     (branch_id, branch_id, branch_id)
                 )
 
-    def calculate_statistics(self, repository_id: int) -> None:
+    def calculate_statistics(self, repository_id: int, repo_path: Optional[str] = None) -> None:
         """
         Calculate and insert repository, branch, and author statistics.
 
@@ -870,9 +961,11 @@ class DatabaseInserter:
 
         Args:
             repository_id: Repository ID
+            repo_path: Optional path to git repository. If provided, total_files will be
+                      calculated using git ls-tree instead of SQL query.
         """
         # Calculate repository statistics
-        self.calculate_repository_statistics(repository_id)
+        self.calculate_repository_statistics(repository_id, repo_path)
 
         # Calculate all branch statistics for the repository
         with self.db.connection() as conn:

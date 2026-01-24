@@ -130,16 +130,21 @@ def main():
         inserter = DatabaseInserter(db)
 
         # Handle different statistics recalculation options
+        # Try to get repo_path if available (for git-based file counting)
+        repo_path_for_stats = None
+        if repo_path:
+            repo_path_for_stats = str(repo_path)
+
         if args.recalculate_statistics:
             if args.verbose:
                 print("Recalculating all statistics...")
-            inserter.calculate_statistics(repo_id)
+            inserter.calculate_statistics(repo_id, repo_path_for_stats)
             if args.verbose:
                 print("All statistics recalculated")
         elif args.recalculate_repo_stats:
             if args.verbose:
                 print("Recalculating repository statistics...")
-            inserter.calculate_repository_statistics(repo_id)
+            inserter.calculate_repository_statistics(repo_id, repo_path_for_stats)
             if args.verbose:
                 print("Repository statistics recalculated")
         elif args.recalculate_branch_stats:
@@ -395,7 +400,7 @@ def main():
         stats_start_time = time.time()
         try:
             if not last_commit_date or len(commits) > 0:
-                inserter.calculate_statistics(repo_id)
+                inserter.calculate_statistics(repo_id, str(repo_path))
                 if args.verbose:
                     print("Statistics calculated")
         except Exception as e:
