@@ -240,6 +240,9 @@ WHERE r.name = 'my-repo'
 GROUP BY month
 ORDER BY month;
 ```
+## External Reporting
+
+[See External Reporting README](reporting/README.md)
 
 ## Development
 
