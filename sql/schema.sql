@@ -70,6 +70,7 @@ CREATE TABLE commit (
     insertions BIGINT DEFAULT 0,
     deletions BIGINT DEFAULT 0,
     is_merge BOOLEAN DEFAULT FALSE,
+    is_in_default_branch BOOLEAN NOT NULL DEFAULT FALSE,
     parent_hashes JSON, -- JSON array of parent commit hashes
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (author_id) REFERENCES author(id),
@@ -80,6 +81,7 @@ CREATE INDEX idx_commit_hash ON commit(hash);
 CREATE INDEX idx_commit_author ON commit(author_id);
 CREATE INDEX idx_commit_committer ON commit(committer_id);
 CREATE INDEX idx_commit_date ON commit(commit_date);
+CREATE INDEX idx_is_default_branch ON commit(is_in_default_branch);
 CREATE INDEX idx_commit_creation_date ON commit(creation_date);
 
 -- Junction table for many-to-many relationship: commits belong to branches
@@ -224,3 +226,7 @@ CREATE TABLE author_repository_statistics (
 
 CREATE INDEX idx_author_repo_stats_author ON author_repository_statistics(author_id);
 CREATE INDEX idx_author_repo_stats_repository ON author_repository_statistics(repository_id);
+
+-- Indexes added while creating reports
+
+CREATE INDEX idx_branch_is_default ON branch (is_default);

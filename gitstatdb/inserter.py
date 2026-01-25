@@ -1052,3 +1052,18 @@ class DatabaseInserter:
                            calculated_at = CURRENT_TIMESTAMP""",
                     (repository_id, repository_id)
                 )
+
+    def do_denormalizations(self, repository_id: int) -> None:
+        """
+        Do denormalizations for the repository.
+        """
+        with self.db.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE commit c
+                       INNER JOIN commit_branch cb ON cb.commit_id = c.id
+                       INNER JOIN branch b ON b.id = cb.branch_id
+                       SET c.is_in_default_branch = TRUE
+                       WHERE b.repository_id = %s AND b.is_default = TRUE""",
+                    (repository_id,)
+                )

@@ -413,6 +413,8 @@ def main():
             seconds = int(stats_elapsed % 60)
             print(f"Statistics calculation completed in {minutes}m {seconds}s")
 
+    inserter.do_denormalizations(repo_id)
+
     if args.verbose:
         total_elapsed = time.time() - repo_start_time
         minutes = int(total_elapsed // 60)
