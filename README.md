@@ -1,15 +1,11 @@
-# gitstatdb
-
-Convert a git repository history into a database for reporting and analysis.
-
-<table>
+<table border=0 style="border: none;">
   <tr>
-    <td>
-      <h3>Gitstatdb Project</h3>
+    <td align="left" valign="top">
+      <h3>GitStatDB Project</h3>
       <p>This tool analyzes Git repositories and stores the statistics in a database for visualization via reporing tools like Metabase. It tracks file changes, commit history, and developer activity across branches.</p>
     </td>
-    <td>
-      <img src="https://path-to-your-image/logo.png" width="200" alt="Gitstatdb Logo">
+    <td align="center" valign="middle">
+      <img src="https://raw.githubusercontent.com/joebordes/gitstatdb/refs/heads/main/images/logo.png" width="250" alt="GitStatDB Logo">
     </td>
   </tr>
 </table>
