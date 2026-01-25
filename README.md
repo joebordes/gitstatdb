@@ -2,6 +2,18 @@
 
 Convert a git repository history into a database for reporting and analysis.
 
+<table>
+  <tr>
+    <td>
+      <h3>Gitstatdb Project</h3>
+      <p>This tool analyzes Git repositories and stores the statistics in a database for visualization via reporing tools like Metabase. It tracks file changes, commit history, and developer activity across branches.</p>
+    </td>
+    <td>
+      <img src="https://path-to-your-image/logo.png" width="200" alt="Gitstatdb Logo">
+    </td>
+  </tr>
+</table>
+
 ## Overview
 
 gitstatdb extracts comprehensive statistics from git repositories and stores them in a MySQL database. Ready to connect Metabase, Superset, or any other of the many amazing reporting tools out there. So, an **ETL process for your git repository**.
