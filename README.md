@@ -2,7 +2,7 @@
   <tr>
     <td align="left" valign="top">
       <h3>GitStatDB Project</h3>
-      <p>This tool analyzes Git repositories and stores the statistics in a database for visualization via reporing tools like Metabase. It tracks file changes, commit history, and developer activity across branches.</p>
+      <p>This tool analyzes Git repositories and stores the statistics in a database for visualization via reporting tools like Metabase. It tracks file changes, commit history, and developer activity across branches.</p>
     </td>
     <td align="center" valign="middle">
       <img src="https://raw.githubusercontent.com/joebordes/gitstatdb/refs/heads/main/images/logo.png" width="250" alt="GitStatDB Logo">
@@ -187,7 +187,7 @@ gitstatdb /path/to/repository --update-merges
 - `--commercial-name`: Commercial name for the repository
 - `--description`: Description of the repository
 - `--skip-statistics`: Skip calculating statistics tables during import
-- `--recalculate-statistics`: Force recalculation of all statistics (repository, branches, authors). Can be run without `repo_path` if repository already exists in database
+- `--recalculate-statistics`: Force recalculation of all statistics (repository, branches, authors). Can be run without `repo_path` if the repository already exists in the database
 - `--recalculate-repo-stats`: Force recalculation of repository statistics only (requires `repo_path`)
 - `--recalculate-branch-stats BRANCH_NAME`: Force recalculation of statistics for a specific branch (requires `repo_path`)
 - `--skip-merges`: Skip processing merge information (faster for repositories with many merges)
@@ -260,6 +260,10 @@ The codebase is organized as follows:
 - `gitstatdb/git_collector.py`: Git repository data collection
 - `gitstatdb/inserter.py`: Database insertion logic
 - `gitstatdb/main.py`: Main entry point and CLI
+
+## Pending work
+
+Besides supporting other reporting platforms, the section about the number of lines of code needs attention. It is not an easy topic, but I have a clear idea of what is needed and how to cover that requirement. Waiting for the next call for help :-)
 
 ## License
 
