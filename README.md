@@ -140,6 +140,91 @@ gitstatdb supports incremental updates. When you run it on a repository that has
 
 **Note:** Deleted branches are only detected and marked in incremental mode: they will **NOT** be marked in the initial execution.
 
+### Initial Execution Expectations
+
+The first execution is, by far, the most complex and time-consuming. To give you some orientation, I share here two executions
+
+<table border=0 style="border: none;">
+  <tr>
+    <td align="left" valign="top">
+    <p><pre>
+(venv) joe@joebhome:~/gitstatdb$ time python gitstatdb/main.py repo_path --commercial-name "Project Name" --description "Project Description" --verbose
+Connected to database
+Collecting repository information...
+Inserting repository: enterticket-src
+Repository ID: 1
+Repository processing completed in 0m 0s
+Collecting all commits...
+Found 24896 commits
+Inserting commits...
+Inserted 24896 commits
+Commits processing completed in 12m 24s
+Collecting branches...
+Found 4562 branches
+Inserting branches...
+Processed 4559 branches
+Branches processing completed in 77m 14s
+Collecting tags...
+Found 1 tags
+Inserting tags...
+Inserted 1 tags
+Tags processing completed in 0m 0s
+Inserting merge information...
+Merge information inserted
+Merges processing completed in 0m 23s
+Calculating statistics...
+Statistics calculated
+Statistics calculation completed in 21m 5s
+ETL process done in 111m 7s
+
+real	111m8,771s
+user	12m27,157s
+sys	4m9,540s
+</pre></p>
+    </td>
+    <td align="left" valign="top">
+    <p><pre>
+(venv) joe@joebhome:~/gitstatdb$ time python gitstatdb/main.py repo_path --commercial-name "Evolutivo.FW" --description "Evolutivo framework" --verbose
+Connected to database
+Collecting repository information...
+Inserting repository: coreBOSNG
+Repository ID: 1
+Repository processing completed in 0m 0s
+Collecting all commits...
+Found 21465 commits
+Inserting commits...
+Inserted 21465 commits
+Commits processing completed in 7m 2s
+Collecting branches...
+Found 376 branches
+Inserting branches...
+Processed 376 branches
+Branches processing completed in 3m 3s
+Collecting tags...
+Found 3 tags
+Inserting tags...
+Inserted 3 tags
+Tags processing completed in 0m 0s
+Inserting merge information...
+Merge information inserted
+Merges processing completed in 0m 2s
+Calculating statistics...
+Statistics calculated
+Statistics calculation completed in 1m 35s
+ETL process done in 11m 53s
+
+real	11m44,072s
+user	4m26,325s
+sys	2m50,068s
+</pre></p>
+    </td>
+  </tr>
+</table>
+
+As you can see, there is an enormous difference. While the number of commits is similar, 24896 versus 21465, what marks the difference is the branches. This is logical when you look at the database structure. We save the relation of commits per branch in the `commits_branch` table, so we know which commits are in each branch. The thing is that when you create a branch, all the commits in the parent branch are shared, and when you merge that branch back into the parent, the new commits are also shared between the two branches. In the above two examples, the project with 376 branches has a commit_branch table with 6 million rows, and the project with  4562 branches has 56 million rows in that table. That takes a while to insert :-)
+
+Once you get this first execution, keeping the statistics up to date is much faster. I recommend you execute once a day or once a week, depending on the activity of your project.
+
 ### Performance Tips
 
 As an orientation, a repository with 24887 commits and 4558 branches (5 years), produces a commit_merge table with 60 million rows and 8000 merges. That takes about 2 hours for the first launch. Then all future launches are incremental and much faster.
