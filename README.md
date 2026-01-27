@@ -148,7 +148,6 @@ The first execution is, by far, the most complex and time-consuming. To give you
   <tr>
     <td align="left" valign="top">
     <p><pre>
-(venv) joe@joebhome:~/gitstatdb$ time python gitstatdb/main.py repo_path --commercial-name "Project Name" --description "Project Description" --verbose
 Connected to database
 Collecting repository information...
 Inserting repository: enterticket-src
@@ -184,7 +183,6 @@ sys	4m9,540s
     </td>
     <td align="left" valign="top">
     <p><pre>
-(venv) joe@joebhome:~/gitstatdb$ time python gitstatdb/main.py repo_path --commercial-name "Evolutivo.FW" --description "Evolutivo framework" --verbose
 Connected to database
 Collecting repository information...
 Inserting repository: coreBOSNG
