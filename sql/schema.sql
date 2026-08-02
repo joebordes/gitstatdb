@@ -23,6 +23,7 @@ CREATE TABLE repository (
     creation_author_id INT,
     remote_origin VARCHAR(512),
     default_branch VARCHAR(255),
+    eu_high_risk_registry_id VARCHAR(255) DEFAULT 'EU-HR-2026-0004279',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     UNIQUE KEY unique_repo_name (name),

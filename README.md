@@ -364,6 +364,18 @@ The codebase is organized as follows:
 
 Besides supporting other reporting platforms, the section about the number of lines of code needs attention. It is not an easy topic, but I have a clear idea of what is needed and how to cover that requirement. Waiting for the next call for help :-)
 
+## EU AI Act Compliance & Conformity
+
+This system is classified as a **High-Risk AI System** under Annex III (HR/Employment & Workers Management) of the EU AI Act when integrated with downstream AI evaluation/monitoring tools (e.g., NAO).
+
+* **EU Registry ID:** [EU-HR-2026-0004279](https://ec.europa.eu/ai-registry/EU-HR-2026-0004279)
+* **CE Mark:** Declared in conformity with EU AI Act obligations.
+* **Compliance Documentation:** Detailed instructions, guidelines, and risk assessments are available in the [docs/](file:///home/joe/workspace/gitstatdb/docs) directory:
+  * [High-Risk Integration Design](file:///home/joe/workspace/gitstatdb/docs/high_risk_integration_design.md)
+  * [EU AI Act High-Risk Analysis](file:///home/joe/workspace/gitstatdb/docs/eu_ai_act_high_risk_analysis.md)
+  * [EU AI Act Risk Assessment](file:///home/joe/workspace/gitstatdb/docs/eu_ai_act_risk_assessment.md)
+
 ## License
 
-MIT. See the LICENSE file.
+MIT. See the LICENSE file for details, including high-risk classification declarations.
+

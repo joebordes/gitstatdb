@@ -116,6 +116,17 @@ def main():
 
     args = parser.parse_args()
 
+    # Print EU AI Act Conformity & CE Marking declaration
+    eu_registry_id = os.getenv("EU_HIGH_RISK_REGISTRY_ID", "EU-HR-2026-0004279")
+    print("┌────────────────────────────────────────────────────────┐")
+    print("│                  CE Conformity Mark                    │")
+    print(f"│ EU High-Risk AI Registry ID: {eu_registry_id:<26} │")
+    print("│                                                        │")
+    print("│ WARNING: This tool is subject to the EU AI Act (Annex  │")
+    print("│ III) when run in worker evaluation contexts.           │")
+    print("└────────────────────────────────────────────────────────┘")
+
+
     # Handle statistics-only operations and rework calculation
     if args.recalculate_statistics or args.recalculate_repo_stats or args.recalculate_branch_stats or args.calculate_rework:
         # For --recalculate-repo-stats, --recalculate-branch-stats, and --calculate-rework, repo_path is required

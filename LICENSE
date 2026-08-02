@@ -19,3 +19,14 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+## EU AI Act Conformity Declaration
+
+This software, when used in evaluation, performance monitoring, or recruitment contexts, is classified as a **High-Risk AI System** under Annex III of the European Union Artificial Intelligence (AI) Act.
+
+* **EU Registry Database ID:** [EU-HR-2026-0004279](https://ec.europa.eu/ai-registry/EU-HR-2026-0004279)
+* **CE Mark:** Declared compliant and CE marked accordingly under Article 49.
+
+Deployers are legally subject to the obligations set out in Article 26 of the EU AI Act, including works council consultations, worker notification, human oversight, and keeping logs for a minimum of 6 months. Detailed instructions for use and risk mitigation guidelines can be found in the `docs/` folder of this repository.

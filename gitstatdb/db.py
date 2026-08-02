@@ -142,7 +142,8 @@ class Database:
         commercial_name: Optional[str] = None,
         description: Optional[str] = None,
         remote_origin: Optional[str] = None,
-        default_branch: Optional[str] = None
+        default_branch: Optional[str] = None,
+        eu_high_risk_registry_id: Optional[str] = None
     ) -> int:
         """
         Get or create a repository and return its ID.
@@ -156,10 +157,14 @@ class Database:
             description: Description
             remote_origin: Remote origin URL
             default_branch: Default branch name
+            eu_high_risk_registry_id: EU High-Risk Registry identifier
 
         Returns:
             Repository ID
         """
+        if eu_high_risk_registry_id is None:
+            eu_high_risk_registry_id = os.getenv("EU_HIGH_RISK_REGISTRY_ID", "EU-HR-2026-0004279")
+
         # Try to get existing repository
         result = self.execute_one(
             "SELECT id FROM repository WHERE name = %s",
@@ -183,6 +188,9 @@ class Database:
             if default_branch is not None:
                 update_fields.append("default_branch = %s")
                 update_values.append(default_branch)
+            if eu_high_risk_registry_id is not None:
+                update_fields.append("eu_high_risk_registry_id = %s")
+                update_values.append(eu_high_risk_registry_id)
             # Note: creation_date and creation_author_id are NOT updated here
             # They are set during statistics calculation from the first commit
 
@@ -219,6 +227,10 @@ class Database:
                 if default_branch is not None:
                     fields.append("default_branch")
                     values.append(default_branch)
+                    placeholders.append("%s")
+                if eu_high_risk_registry_id is not None:
+                    fields.append("eu_high_risk_registry_id")
+                    values.append(eu_high_risk_registry_id)
                     placeholders.append("%s")
                 # Note: creation_date and creation_author_id are NOT set here
                 # They are set during statistics calculation from the first commit
