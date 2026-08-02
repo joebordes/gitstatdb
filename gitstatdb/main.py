@@ -108,6 +108,12 @@ def main():
         help="Age threshold in days for deleted code to count as rework (default: 30)"
     )
 
+    parser.add_argument(
+        "--anonymize",
+        action="store_true",
+        help="Anonymize/Pseudonymize names, emails, branch names, and commit messages"
+    )
+
     args = parser.parse_args()
 
     # Handle statistics-only operations and rework calculation
@@ -147,7 +153,13 @@ def main():
             return 1
         repo_id = repo_result[0]
 
-        inserter = DatabaseInserter(db)
+        # Get anonymization salt if anonymize is enabled
+        salt = None
+        if args.anonymize:
+            from gitstatdb.anonymizer import get_anonymization_salt
+            salt = get_anonymization_salt(str(repo_path))
+
+        inserter = DatabaseInserter(db, anonymize=args.anonymize, anonymize_salt=salt)
 
         # Handle different statistics recalculation options
         # Try to get repo_path if available (for git-based file counting)
@@ -220,7 +232,12 @@ def main():
     # Initialize collector and inserter
     try:
         collector = GitCollector(str(repo_path))
-        inserter = DatabaseInserter(db)
+        # Get anonymization salt if anonymize is enabled
+        salt = None
+        if args.anonymize:
+            from gitstatdb.anonymizer import get_anonymization_salt
+            salt = get_anonymization_salt(str(repo_path))
+        inserter = DatabaseInserter(db, anonymize=args.anonymize, anonymize_salt=salt)
     except Exception as e:
         print(f"Error initializing collector: {e}")
         return 1

@@ -13,17 +13,33 @@ class DatabaseInserter:
     # Batch size for database operations to avoid memory issues
     BATCH_SIZE = 4000
 
-    def __init__(self, db: Database):
+    def __init__(self, db: Database, anonymize: bool = False, anonymize_salt: Optional[str] = None):
         """
         Initialize database inserter.
 
         Args:
             db: Database instance
+            anonymize: Whether to anonymize personal data
+            anonymize_salt: Salt used for hashing anonymized fields
         """
         self.db = db
+        self.anonymize = anonymize
+        self.anonymize_salt = anonymize_salt or ""
+        self.anonymizer = None
         self.author_cache: Dict[Tuple[str, str], int] = {}  # (name, email) -> id
         self.file_cache: Dict[Tuple[int, str], int] = {}  # (repo_id, path) -> id
         self.commit_cache: Dict[str, int] = {}  # hash -> id
+
+    def _get_anonymizer(self, repository_id: int):
+        """Lazy-initialize the Anonymizer helper."""
+        if not self.anonymizer:
+            from .anonymizer import Anonymizer
+            default_branch = None
+            res = self.db.execute_one("SELECT default_branch FROM repository WHERE id = %s", (repository_id,))
+            if res:
+                default_branch = res[0]
+            self.anonymizer = Anonymizer(self.anonymize_salt, default_branch)
+        return self.anonymizer
 
     def insert_repository(self, repo_info: Dict) -> int:
         """
@@ -163,6 +179,10 @@ class DatabaseInserter:
             repository_id: Repository ID
             commits: List of Commit objects
         """
+        if self.anonymize:
+            anon = self._get_anonymizer(repository_id)
+            commits = [anon.anonymize_commit(c) for c in commits]
+
         commit_data = []
         file_change_data = []
 
@@ -331,6 +351,17 @@ class DatabaseInserter:
         Returns:
             Dictionary mapping branch names to branch IDs
         """
+        if self.anonymize:
+            anon = self._get_anonymizer(repository_id)
+            branches = [anon.anonymize_branch(b) for b in branches]
+            commits = [anon.anonymize_commit(c) for c in commits]
+            if collector:
+                original_get = collector.get_deleted_branches_from_git
+                def anon_get():
+                    raw_branches = original_get()
+                    return [anon.anonymize_branch_name(b) for b in raw_branches]
+                collector.get_deleted_branches_from_git = anon_get
+
         branch_ids = {}
         commit_hash_to_id = {}
 
@@ -564,6 +595,10 @@ class DatabaseInserter:
             tags: List of Tag objects
             branch_ids: Dictionary mapping branch names to branch IDs
         """
+        if self.anonymize:
+            anon = self._get_anonymizer(repository_id)
+            tags = [anon.anonymize_tag(t) for t in tags]
+
         for tag in tags:
             # Get commit ID
             commit_id = self.commit_cache.get(tag.commit_hash)
@@ -606,6 +641,10 @@ class DatabaseInserter:
             commits: List of Commit objects
             branch_ids: Dictionary mapping branch names to branch IDs
         """
+        if self.anonymize:
+            anon = self._get_anonymizer(repository_id)
+            commits = [anon.anonymize_commit(c) for c in commits]
+
         merge_commits = [c for c in commits if c.is_merge]
         if not merge_commits:
             return
