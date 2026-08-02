@@ -28,6 +28,7 @@ class Commit:
     insertions: int
     deletions: int
     is_merge: bool
+    is_revert: bool
     file_changes: List[Dict[str, any]]  # List of file change dicts
 
 
@@ -206,6 +207,8 @@ class GitCollector:
             insertions = sum(fc.get("insertions", 0) for fc in file_changes)
             deletions = sum(fc.get("deletions", 0) for fc in file_changes)
 
+            is_revert = message.lower().startswith("revert")
+
             return Commit(
                 hash=hash_val,
                 author=author,
@@ -218,6 +221,7 @@ class GitCollector:
                 insertions=insertions,
                 deletions=deletions,
                 is_merge=is_merge,
+                is_revert=is_revert,
                 file_changes=file_changes
             )
         except (RuntimeError, ValueError, IndexError) as e:

@@ -71,6 +71,7 @@ CREATE TABLE commit (
     deletions BIGINT DEFAULT 0,
     is_merge BOOLEAN DEFAULT FALSE,
     is_in_default_branch BOOLEAN NOT NULL DEFAULT FALSE,
+    is_revert BOOLEAN DEFAULT FALSE,
     parent_hashes JSON, -- JSON array of parent commit hashes
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (author_id) REFERENCES author(id),
@@ -83,6 +84,7 @@ CREATE INDEX idx_commit_committer ON commit(committer_id);
 CREATE INDEX idx_commit_date ON commit(commit_date);
 CREATE INDEX idx_is_default_branch ON commit(is_in_default_branch);
 CREATE INDEX idx_commit_creation_date ON commit(creation_date);
+CREATE INDEX idx_commit_is_revert ON commit(is_revert);
 
 -- Junction table for many-to-many relationship: commits belong to branches
 CREATE TABLE commit_branch (
@@ -200,6 +202,8 @@ CREATE TABLE branch_statistics (
     files_changed_count INT DEFAULT 0,
     first_commit_date TIMESTAMP NULL,
     last_commit_date TIMESTAMP NULL,
+    cycle_time_seconds INT DEFAULT NULL,
+    review_time_seconds INT DEFAULT NULL,
     calculated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE KEY unique_branch_stats (branch_id),
     FOREIGN KEY (branch_id) REFERENCES branch(id) ON DELETE CASCADE
@@ -230,3 +234,18 @@ CREATE INDEX idx_author_repo_stats_repository ON author_repository_statistics(re
 -- Indexes added while creating reports
 
 CREATE INDEX idx_branch_is_default ON branch (is_default);
+
+-- Rework statistics table
+CREATE TABLE rework_statistics (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    repository_id INT NOT NULL,
+    window_days INT NOT NULL DEFAULT 30,
+    age_days INT NOT NULL DEFAULT 30,
+    total_deleted_lines INT NOT NULL,
+    young_deleted_lines INT NOT NULL,
+    rework_rate DECIMAL(5,4) NOT NULL,
+    calculated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (repository_id) REFERENCES repository(id) ON DELETE CASCADE
+);
+
+CREATE INDEX idx_rework_repo ON rework_statistics(repository_id);

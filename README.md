@@ -263,9 +263,21 @@ gitstatdb /path/to/repository --update-merges
 
 **Note:** The `--update-merges` option is useful when you've already imported commits and branches, but want to update or recalculate merge relationships without re-processing everything.
 
+### Rework Calculation Options
+
+Calculate rework rate (share of deleted lines under N days old when deleted) for the repository:
+
+```bash
+# Calculate rework with default options (window: 30 days, age: 30 days)
+gitstatdb /path/to/repository --calculate-rework
+
+# Customize window and age limits
+gitstatdb /path/to/repository --calculate-rework --rework-window 14 --rework-age 14
+```
+
 ### Command Line Options
 
-- `repo_path`: Path to git repository (optional when using `--recalculate-statistics`, required for other `--recalculate-*` options)
+- `repo_path`: Path to git repository (optional when using `--recalculate-statistics`, required for other `--recalculate-*` options and `--calculate-rework`)
 - `--db-connection`: MySQL connection string (not used, kept for compatibility. Use DB_NAME, DB_USER, DB_PASSWORD env vars)
 - `--commercial-name`: Commercial name for the repository
 - `--description`: Description of the repository
@@ -275,6 +287,9 @@ gitstatdb /path/to/repository --update-merges
 - `--recalculate-branch-stats BRANCH_NAME`: Force recalculation of statistics for a specific branch (requires `repo_path`)
 - `--skip-merges`: Skip processing merge information (faster for repositories with many merges)
 - `--update-merges`: Only process merge information (useful for incremental updates; assumes commits and branches are already in the database)
+- `--calculate-rework`: Calculate rework rate for the repository (requires `repo_path`)
+- `--rework-window WINDOW`: Lookback window in days to search for deleted code (default: 30)
+- `--rework-age AGE`: Age threshold in days for deleted code to count as rework (default: 30)
 - `--verbose`, `-v`: Verbose output with timing information for each processing stage
 
 ## Database Schema
@@ -284,15 +299,16 @@ The database schema includes:
 - `author`: Normalized author information (tracks both commit authors and committers)
 - `repository`: Repository metadata including commercial name, description, remote origin, default branch, and creation date/author (set from first commit)
 - `branch`: Branch information with statistics, creation date, deletion status, and deletion date
-- `commit`: Commit details with author, committer, churn metrics, parent commit hashes (JSON), and merge status
+- `commit`: Commit details with author, committer, churn metrics, parent commit hashes (JSON), merge status, and `is_revert` status
 - `commit_branch`: Many-to-many relationship between commits and branches
 - `file`: Files tracked in the repository with file extensions and path hashing for efficient lookups
 - `file_change`: Individual file changes per commit (added, modified, deleted, renamed, copied) with line-level statistics
 - `tag`: Git tags (both annotated and lightweight) with author, message, and date
 - `merge`: Merge relationships with automatic detection of source and target branches
 - `repository_statistics`: Aggregated repository statistics
-- `branch_statistics`: Aggregated branch statistics
+- `branch_statistics`: Aggregated branch statistics (now including pre-calculated cycle and review times)
 - `author_repository_statistics`: Author contribution statistics per repository
+- `rework_statistics`: Cached rework metrics (total deleted lines, young deleted lines, rework rate) per repository.
 
 See `sql/schema.sql` and `sql/EntityRelationDiagram.pdf` for the complete schema definition.
 

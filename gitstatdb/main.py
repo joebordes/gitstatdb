@@ -88,13 +88,33 @@ def main():
         help="Only process merge information (useful for incremental updates)"
     )
 
+    parser.add_argument(
+        "--calculate-rework",
+        action="store_true",
+        help="Calculate rework rate for the repository"
+    )
+
+    parser.add_argument(
+        "--rework-window",
+        type=int,
+        default=30,
+        help="Lookback window in days to search for deleted code (default: 30)"
+    )
+
+    parser.add_argument(
+        "--rework-age",
+        type=int,
+        default=30,
+        help="Age threshold in days for deleted code to count as rework (default: 30)"
+    )
+
     args = parser.parse_args()
 
-    # Handle statistics-only operations
-    if args.recalculate_statistics or args.recalculate_repo_stats or args.recalculate_branch_stats:
-        # For --recalculate-repo-stats and --recalculate-branch-stats, repo_path is required
-        if (args.recalculate_repo_stats or args.recalculate_branch_stats) and not args.repo_path:
-            parser.error("repo_path is required when using --recalculate-repo-stats or --recalculate-branch-stats")
+    # Handle statistics-only operations and rework calculation
+    if args.recalculate_statistics or args.recalculate_repo_stats or args.recalculate_branch_stats or args.calculate_rework:
+        # For --recalculate-repo-stats, --recalculate-branch-stats, and --calculate-rework, repo_path is required
+        if (args.recalculate_repo_stats or args.recalculate_branch_stats or args.calculate_rework) and not args.repo_path:
+            parser.error("repo_path is required when using --recalculate-repo-stats, --recalculate-branch-stats, or --calculate-rework")
 
         # For --recalculate-statistics, repo_path is optional (uses current directory if not provided)
         if not args.repo_path:
@@ -162,6 +182,11 @@ def main():
             inserter.calculate_branch_statistics(branch_id)
             if args.verbose:
                 print(f"Branch statistics recalculated")
+        elif args.calculate_rework:
+            if args.verbose:
+                print(f"Calculating rework rate (window: {args.rework_window} days, age: {args.rework_age} days)...")
+            total, young, rate = inserter.calculate_rework(repo_id, str(repo_path), args.rework_window, args.rework_age)
+            print(f"Rework rate calculation complete: deleted lines: {total} | young (<{args.rework_age}d): {young} | rework rate: {rate:.1%}")
 
         return 0
 

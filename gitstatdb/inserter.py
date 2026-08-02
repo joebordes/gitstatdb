@@ -210,6 +210,7 @@ class DatabaseInserter:
                 commit.insertions,
                 commit.deletions,
                 commit.is_merge,
+                commit.is_revert,
                 parent_hashes_json
             ))
 
@@ -237,8 +238,8 @@ class DatabaseInserter:
                         cur.executemany(
                             """INSERT INTO commit
                                (hash, author_id, committer_id, message, creation_date, commit_date,
-                               churn, files_changed, insertions, deletions, is_merge, parent_hashes)
-                               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                               churn, files_changed, insertions, deletions, is_merge, is_revert, parent_hashes)
+                               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                                ON DUPLICATE KEY UPDATE
                                    author_id = VALUES(author_id),
                                    committer_id = VALUES(committer_id),
@@ -250,6 +251,7 @@ class DatabaseInserter:
                                    insertions = VALUES(insertions),
                                    deletions = VALUES(deletions),
                                    is_merge = VALUES(is_merge),
+                                   is_revert = VALUES(is_revert),
                                    parent_hashes = VALUES(parent_hashes)""",
                             batch
                         )
@@ -924,7 +926,7 @@ class DatabaseInserter:
                 cur.execute(
                     """INSERT INTO branch_statistics
                        (branch_id, total_commits, total_churn, total_insertions, total_deletions,
-                        files_changed_count, first_commit_date, last_commit_date)
+                        files_changed_count, first_commit_date, last_commit_date, cycle_time_seconds, review_time_seconds)
                        SELECT
                            %s,
                            COUNT(DISTINCT c.id),
@@ -937,7 +939,9 @@ class DatabaseInserter:
                             INNER JOIN file_change fc ON fc.commit_id = c2.id
                             WHERE cb2.branch_id = %s),
                            MIN(c.commit_date),
-                           MAX(c.commit_date)
+                           MAX(c.commit_date),
+                           TIMESTAMPDIFF(SECOND, MIN(c.commit_date), (SELECT MAX(merge_date) FROM merge WHERE source_branch_id = %s)),
+                           TIMESTAMPDIFF(SECOND, MAX(CASE WHEN c.is_merge = FALSE THEN c.commit_date ELSE NULL END), (SELECT MAX(merge_date) FROM merge WHERE source_branch_id = %s))
                        FROM commit_branch cb
                        INNER JOIN commit c ON c.id = cb.commit_id
                        WHERE cb.branch_id = %s
@@ -949,8 +953,10 @@ class DatabaseInserter:
                            files_changed_count = VALUES(files_changed_count),
                            first_commit_date = VALUES(first_commit_date),
                            last_commit_date = VALUES(last_commit_date),
+                           cycle_time_seconds = VALUES(cycle_time_seconds),
+                           review_time_seconds = VALUES(review_time_seconds),
                            calculated_at = CURRENT_TIMESTAMP""",
-                    (branch_id, branch_id, branch_id)
+                    (branch_id, branch_id, branch_id, branch_id, branch_id)
                 )
 
     def calculate_statistics(self, repository_id: int, repo_path: Optional[str] = None) -> None:
@@ -975,7 +981,7 @@ class DatabaseInserter:
                 cur.execute(
                     """INSERT INTO branch_statistics
                        (branch_id, total_commits, total_churn, total_insertions, total_deletions,
-                        files_changed_count, first_commit_date, last_commit_date)
+                        files_changed_count, first_commit_date, last_commit_date, cycle_time_seconds, review_time_seconds)
                        SELECT
                            branch_stats.branch_id,
                            branch_stats.total_commits,
@@ -984,7 +990,9 @@ class DatabaseInserter:
                            branch_stats.total_deletions,
                            COALESCE(file_counts.files_changed_count, 0),
                            branch_stats.first_commit_date,
-                           branch_stats.last_commit_date
+                           branch_stats.last_commit_date,
+                           TIMESTAMPDIFF(SECOND, branch_stats.first_commit_date, branch_merges.max_merge_date) as cycle_time_seconds,
+                           TIMESTAMPDIFF(SECOND, branch_stats.last_non_merge_date, branch_merges.max_merge_date) as review_time_seconds
                        FROM (
                            SELECT
                                cb.branch_id,
@@ -993,7 +1001,8 @@ class DatabaseInserter:
                                COALESCE(SUM(c.insertions), 0) as total_insertions,
                                COALESCE(SUM(c.deletions), 0) as total_deletions,
                                MIN(c.commit_date) as first_commit_date,
-                               MAX(c.commit_date) as last_commit_date
+                               MAX(c.commit_date) as last_commit_date,
+                               MAX(CASE WHEN c.is_merge = FALSE THEN c.commit_date ELSE NULL END) as last_non_merge_date
                            FROM commit_branch cb
                            INNER JOIN commit c ON c.id = cb.commit_id
                            INNER JOIN branch b ON b.id = cb.branch_id
@@ -1011,6 +1020,13 @@ class DatabaseInserter:
                            WHERE b.repository_id = %s
                            GROUP BY cb.branch_id
                        ) file_counts ON file_counts.branch_id = branch_stats.branch_id
+                       LEFT JOIN (
+                           SELECT
+                               source_branch_id,
+                               MAX(merge_date) as max_merge_date
+                           FROM merge
+                           GROUP BY source_branch_id
+                       ) branch_merges ON branch_merges.source_branch_id = branch_stats.branch_id
                        ON DUPLICATE KEY UPDATE
                            total_commits = VALUES(total_commits),
                            total_churn = VALUES(total_churn),
@@ -1019,6 +1035,8 @@ class DatabaseInserter:
                            files_changed_count = VALUES(files_changed_count),
                            first_commit_date = VALUES(first_commit_date),
                            last_commit_date = VALUES(last_commit_date),
+                           cycle_time_seconds = VALUES(cycle_time_seconds),
+                           review_time_seconds = VALUES(review_time_seconds),
                            calculated_at = CURRENT_TIMESTAMP""",
                     (repository_id, repository_id)
                 )
@@ -1067,3 +1085,57 @@ class DatabaseInserter:
                        WHERE b.repository_id = %s AND b.is_default = TRUE""",
                     (repository_id,)
                 )
+
+    def calculate_rework(self, repository_id: int, repo_path: str, window_days: int = 30, age_days: int = 30) -> Tuple[int, int, float]:
+        """
+        Calculate rework rate for the repository and store in rework_statistics.
+        """
+        import subprocess
+        import re
+
+        def git(args: List[str]) -> str:
+            res = subprocess.run(["git"] + args, cwd=repo_path, capture_output=True, text=True)
+            return res.stdout
+
+        young = total = 0
+        try:
+            log_output = git(["log", f"--since={window_days} days ago", "--no-merges", "--pretty=%H %ct"])
+            for entry in log_output.splitlines():
+                if not entry.strip():
+                    continue
+                parts = entry.split()
+                if len(parts) < 2:
+                    continue
+                sha, ts = parts[0], parts[1]
+                deleted_at = int(ts)
+
+                diff_tree = git(["diff-tree", "--no-commit-id", "--name-only", "-r", sha])
+                for f in diff_tree.splitlines():
+                    if not f.strip():
+                        continue
+                    diff = git(["diff", "-U0", f"{sha}^", sha, "--", f])
+                    for m in re.finditer(r"^@@ -(\d+)(?:,(\d+))?", diff, re.M):
+                        start = int(m.group(1))
+                        count = int(m.group(2) or 1)
+                        if count == 0:
+                            continue
+                        blame = git(["blame", "--line-porcelain", f"-L{start},+{count}", f"{sha}^", "--", f])
+                        for a in re.finditer(r"^author-time (\d+)", blame, re.M):
+                            total += 1
+                            if deleted_at - int(a.group(1)) < age_days * 86400:
+                                young += 1
+        except Exception as e:
+            print(f"Error executing git commands for rework: {e}")
+
+        rework_rate = float(young) / total if total > 0 else 0.0
+
+        # Save to database
+        with self.db.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO rework_statistics
+                       (repository_id, window_days, age_days, total_deleted_lines, young_deleted_lines, rework_rate)
+                       VALUES (%s, %s, %s, %s, %s, %s)""",
+                    (repository_id, window_days, age_days, total, young, rework_rate)
+                )
+        return total, young, rework_rate
